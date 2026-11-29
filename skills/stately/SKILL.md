@@ -67,9 +67,10 @@ different model.
 For a described process, author an XState v6 JSON config with named states,
 events, and object transitions. Call `visualize_machine` with
 `{ format: "json", machine: config }`. Return the Stately link and show the
-interactive diagram or PNG when supported. In a terminal or other text-only
-interface, pass `presentation: "unicode"` or `presentation: "ascii"` and
-display the returned diagram in a monospace code block. This creates a
+interactive diagram or PNG when supported. Omit `presentation`: the default
+requests both the PNG and a Unicode text diagram. Pass `presentation: "unicode"`
+or `presentation: "ascii"` only when the user asks for a text diagram, and
+display it in a monospace code block. This creates a
 temporary visualization without saving a hosted model.
 For several charts, including "show me what the state machines look like",
 call `visualize_machines` with up to 20 models in one temporary workspace.
