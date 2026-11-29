@@ -40,7 +40,7 @@
 
 | Field | Required for | Value |
 | --- | --- | --- |
-| `id` | all | `<file> > <describe titles> > <test title>`, as the inventory prints it |
+| `id` | all | `<file> > <describe titles> > <test title>`, as the inventory prints it (Playwright paths are relative to `testDir`) |
 | `status` | all | `mapped`, `residual`, or `dropped` (`--init` writes `todo`, which fails) |
 | `events` | `mapped` | Model events in legacy order, with the payloads the test used. `[]` checks only the initial state |
 | `assertions[].legacy` | `mapped` | The legacy assertion, quoted |
@@ -75,10 +75,10 @@ for (const entry of ledger.tests.filter((t) => t.status === 'mapped')) {
 ## Playwright
 
 ```ts
-import { test } from '@playwright/test';
+import { test, type Page } from '@playwright/test';
 import type { EventFrom } from 'xstate';
-import { testPaths } from '@xstate/test';
-import { createPlaywrightSut } from '@xstate/test/playwright';
+import { testPaths } from '@xstate/test/paths';
+import { createPlaywrightSut, type PlaywrightPage } from '@xstate/test/playwright';
 import { loginMachine } from './login.machine';
 import { loginPage } from './login.page';
 import ledger from './e2e-parity.json' with { type: 'json' };
@@ -89,7 +89,8 @@ for (const entry of ledger.tests.filter((t) => t.status === 'mapped')) {
   test(`parity: ${entry.id}`, async ({ page }, testInfo) => {
     await testPaths(loginMachine, {
       fromEvents: entry.events as Event[],
-      sut: createPlaywrightSut(page, { ...loginPage, testInfo })
+      // The cast works around the beta.3 type issue with Playwright 1.64+.
+      sut: createPlaywrightSut(page as Page & PlaywrightPage, { ...loginPage, testInfo })
     });
   });
 }

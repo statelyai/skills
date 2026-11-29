@@ -33,9 +33,15 @@ Rules:
    the graph is too large to enumerate. Use `createPlaywrightSut` for web
    pages.
 
-`2.0.0-beta.3` with `@playwright/test` 1.64+: `createPlaywrightSut(page)`
-fails to type-check (`tracing.start()` returns `Promise<Disposable>`). Tell
-the user, and check for a fixed release before adding a cast.
+Known issues in `2.0.0-beta.3` (check for a fixed release first):
+
+- `failures` works only with `testPaths` from `@xstate/test` (needs
+  fast-check). From `@xstate/test/paths` it throws `failureStore.load is not a
+  function`.
+- With `@playwright/test` 1.64+, `createPlaywrightSut(page)` fails to
+  type-check (`tracing.start()` returns `Promise<Disposable>`). Pass
+  `page as Page & PlaywrightPage`. Playwright does not type-check tests, so
+  run `tsc --noEmit`.
 
 ## Write a model test
 
@@ -43,16 +49,21 @@ the user, and check for a fixed release before adding a cast.
    under test. Mark parts taken from code and ask the user to confirm them.
 2. Model only what a user can see and do, one machine per flow. Declare
    `meta: types<{ requirements?: string | string[] }>()` in `schemas` to use
-   `meta.requirements`.
+   `meta.requirements`. Write each `target` literally in the transition, not
+   in a helper, so the diagram draws it.
 3. Visualize the model and confirm it with the user before writing the SUT.
 4. `projectModel(snapshot)` and `read()` return the same shape, containing
-   only what the UI shows.
+   only what the UI shows. If the UI depends on the pointer (hover), move the
+   pointer to a neutral spot after every event except hover events.
 5. The SUT resets in `create()` (Playwright: `reset`), waits in `settle()`,
    and stubs the network per event case with `mocks` or `outcomes`.
 6. Bound growing context with `stopWhen` or `serializeState`. Do not raise
-   `limit` to fix a `limit` error.
+   `limit` to fix a `limit` error. Count paths before attaching a browser:
+   `testPaths` without `sut` returns `results` only.
 7. Gate with `assertTestCoverage(coverage, { transitions: 1, stateNodes: 1 })`
    and set `failures: true`.
+8. Put Playwright model tests under the existing `testDir` so they use the
+   same `webServer` and projects.
 
 ## Replace end-to-end tests
 
@@ -76,18 +87,25 @@ templates: [references/parity-ledger.md](references/parity-ledger.md).
    - `dropped`: only with the user's approval (`approvedBy`).
 
    Extend the model or projection until every assertion has an oracle. Never
-   weaken an assertion.
+   weaken an assertion. A test with no `expect` asserts that its actions
+   succeed: quote the action as `legacy` and use the oracle that fails when
+   the action has no effect.
 4. Replay each mapped entry with `testPaths(machine, { fromEvents })`. On
    `Path diverged`, fix the model or adapter, not the ledger.
 5. Add generated coverage (`pathGenerator: 'edges'`) with `assertTestCoverage`.
 6. `node <skill-dir>/scripts/parity-check.mjs --inventory e2e-inventory.json --ledger e2e-parity.json`
    must exit 0.
-7. Negative controls: for each assertion, change the value the application
-   shows at that step (edit the app, a mock, or fixture data) and confirm the
-   replay fails there. Changing `projectModel` alone does not prove `read()`
-   observes the value. If no application-side change is possible, mark the
-   test residual. Revert every control.
-8. Run both suites in CI under the legacy suite's browser projects. After a
+7. Negative controls: for each assertion, change what the application shows
+   (edit the app, a mock, or fixture data) so the value first differs at the
+   asserted step, and confirm the replay fails there. The replay stops at the
+   first divergence, so a change that breaks an earlier step proves nothing.
+   Changing `projectModel` alone does not prove `read()` observes the value.
+   If no application-side change is possible, mark the test residual. Revert
+   every control.
+8. If the project can collect code coverage (Istanbul, or V8 through
+   `page.coverage`), run both suites with it. Code only the legacy suite
+   executes is a gap.
+9. Run both suites in CI under the legacy suite's browser projects. After a
    green run, delete mapped tests, keep residual ones, and commit the ledger.
 
 Usually residual: screenshots, accessibility audits, exact request payloads,
@@ -98,13 +116,51 @@ analytics, performance, copy not in the projection, multiple tabs or users.
 - `visualize_machine` with `{ machine: "<model source>", format: "xstate" }`.
   In a terminal, add `presentation: "unicode"` and show the diagram in a code
   block.
-- Legacy coverage: `open_stately_editor` with one `session.highlights` entry
-  `{ kind: "scenario", label: "<test id>", scenario: { events } }` per mapped
-  test.
-- A failure: pass the trace's events as `session.simulation`.
+- A failure: `open_stately_editor` with the trace's events as
+  `session.simulation`.
+- Coverage while tests run: see [Watch coverage](#watch-coverage).
 
 Copy links exactly. Without a Stately connection, say how to sign in (Claude
 Code: `/mcp`, authenticate `stately`; Codex: `codex mcp login stately`).
+
+## Watch coverage
+
+`scripts/coverage-viewer.mjs` shows the model in a Stately embed and colors
+state nodes and transitions green when a run covers them and red when no run
+has.
+
+```sh
+node <skill-dir>/scripts/coverage-viewer.mjs --machine <model file>
+```
+
+Open `http://localhost:5173`. The viewer loads `@statelyai/sdk` from the
+project (`--sdk <dist dir>` otherwise). The hosted editor needs sign-in or
+`STATELY_API_KEY`; `--viz <url>` selects another editor.
+
+Report each run from the tests, then run them with
+`MBT_VIEWER_URL=http://localhost:5173`:
+
+```ts
+import { test } from '@playwright/test';
+import { testCoverageToJSON } from '@xstate/test/paths';
+
+type Coverage = Parameters<typeof testCoverageToJSON>[0];
+
+export async function reportCoverage(coverage: Coverage) {
+  const url = process.env.MBT_VIEWER_URL;
+  if (!url) return;
+  await fetch(`${url}/coverage`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      coverage: testCoverageToJSON(coverage),
+      label: test.info().title
+    })
+  }).catch(() => {});
+}
+```
+
+Call `reportCoverage(result.coverage)` after each `testPaths`.
 
 ## Migrate from 0.x or 1.0 beta
 
