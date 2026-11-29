@@ -118,7 +118,9 @@ Read the relevant source, contracts, and tests first. Then:
 For "help me understand this app", onboarding, or keeping app documentation
 current after code changes, follow
 [app-understanding.md](references/app-understanding.md) and use the
-`understand_app` and `maintain_app` prompts when exposed. For proposals, source
+`understand_app` and `maintain_app` prompts when exposed. To show what a new
+user can do, with evidence from code, tests, docs and the running app, follow
+[evidence-angles.md](references/evidence-angles.md). For proposals, source
 freshness, applying an authorized change, and regenerating from the resulting
 code, follow [native-workflow.md](references/native-workflow.md). A graph edit
 is never a code change; implement only after explicit authorization.
