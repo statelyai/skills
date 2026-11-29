@@ -3,9 +3,10 @@
 // each entry is complete enough to delete the legacy test safely.
 //
 // Usage:
-//   node parity-check.mjs --inventory <file> --ledger <file> [--root <dir>]
-//   node parity-check.mjs --inventory <file> --init [--root <dir>] > e2e-parity.json
+//   node parity-check.mjs --inventory <file>... --ledger <file> [--root <dir>]
+//   node parity-check.mjs --inventory <file>... --init [--root <dir>] > e2e-parity.json
 //
+// Repeat --inventory once per runner (Playwright and Vitest, for example).
 // --init prints a ledger skeleton with one "todo" entry per legacy test.
 //
 // Inventory formats (detected automatically):
@@ -23,17 +24,21 @@ function arg(name) {
   return i === -1 ? undefined : process.argv[i + 1];
 }
 
+function args(name) {
+  return process.argv.flatMap((a, i) => (a === `--${name}` && process.argv[i + 1] ? [process.argv[i + 1]] : []));
+}
+
 function fail(message) {
   console.error(`parity-check: ${message}`);
   process.exit(2);
 }
 
-const inventoryPath = arg('inventory');
+const inventoryPaths = args('inventory');
 const ledgerPath = arg('ledger');
 const root = resolve(arg('root') ?? process.cwd());
 const init = process.argv.includes('--init');
-if (!inventoryPath || (!ledgerPath && !init)) {
-  fail('usage: parity-check.mjs --inventory <file> (--ledger <file> | --init) [--root <dir>]');
+if (inventoryPaths.length === 0 || (!ledgerPath && !init)) {
+  fail('usage: parity-check.mjs --inventory <file>... (--ledger <file> | --init) [--root <dir>]');
 }
 
 function readJson(path) {
@@ -101,7 +106,7 @@ function uniqueIds(records) {
   return [...new Set(records.map((r) => r.id))];
 }
 
-const inventory = uniqueIds(inventoryRecords(readJson(inventoryPath)));
+const inventory = uniqueIds(inventoryPaths.flatMap((path) => inventoryRecords(readJson(path))));
 
 if (init) {
   const tests = inventory.map((id) => ({ id, status: 'todo', events: [], assertions: [] }));
@@ -162,10 +167,14 @@ for (const [i, entry] of ledger.tests.entries()) {
 const unmapped = inventory.filter((id) => !byId.has(id));
 for (const id of unmapped) errors.push(`"${id}": legacy test has no ledger entry`);
 
+// A deleted mapped test is expected after migration. A residual test must
+// keep running, so a missing one is lost coverage.
 const inventorySet = new Set(inventory);
-for (const id of byId.keys()) {
-  const entry = byId.get(id);
-  if (!inventorySet.has(id) && entry.status !== 'dropped') {
+for (const [id, entry] of byId) {
+  if (inventorySet.has(id)) continue;
+  if (entry.status === 'residual') {
+    errors.push(`"${id}": residual test is missing from the inventory; restore it or update "keptIn" and the id`);
+  } else if (entry.status !== 'dropped') {
     warnings.push(`"${id}": ledger entry has no matching legacy test (renamed or already deleted?)`);
   }
 }

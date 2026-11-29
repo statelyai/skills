@@ -71,14 +71,16 @@ Generated paths may skip a legacy test's sequence, and the projection may
 miss what it asserted. Track each legacy test in a ledger. Format and
 templates: [references/parity-ledger.md](references/parity-ledger.md).
 
-1. Inventory with the runner, not by reading files:
+1. Inventory with each runner the project uses, not by reading files. Write
+   one file per runner:
 
    ```sh
-   npx playwright test --list --reporter=json > e2e-inventory.json
-   npx vitest list e2e --json=e2e-inventory.json
+   npx playwright test --list --reporter=json > e2e-inventory.playwright.json
+   npx vitest list e2e --json=e2e-inventory.vitest.json
    ```
 
-2. `node <skill-dir>/scripts/parity-check.mjs --inventory e2e-inventory.json --init > e2e-parity.json`
+2. `node <skill-dir>/scripts/parity-check.mjs --inventory e2e-inventory.playwright.json --inventory e2e-inventory.vitest.json --init > e2e-parity.json`.
+   Pass the same `--inventory` flags in step 6.
 3. For each test, read the body, hooks, fixtures, and page objects. Record
    its user actions as `events` (setup goes in `input`, reset, or `mocks`),
    each assertion with `afterStep` and its `oracle`, and a `status`:
@@ -93,8 +95,8 @@ templates: [references/parity-ledger.md](references/parity-ledger.md).
 4. Replay each mapped entry with `testPaths(machine, { fromEvents })`. On
    `Path diverged`, fix the model or adapter, not the ledger.
 5. Add generated coverage (`pathGenerator: 'edges'`) with `assertTestCoverage`.
-6. `node <skill-dir>/scripts/parity-check.mjs --inventory e2e-inventory.json --ledger e2e-parity.json`
-   must exit 0.
+6. `node <skill-dir>/scripts/parity-check.mjs --inventory <each inventory> --ledger e2e-parity.json`
+   must exit 0. A residual test missing from the inventory fails the check.
 7. Negative controls: for each assertion, change what the application shows
    (edit the app, a mock, or fixture data) so the value first differs at the
    asserted step, and confirm the replay fails there. The replay stops at the
@@ -133,12 +135,13 @@ has.
 node <skill-dir>/scripts/coverage-viewer.mjs --machine <model file>
 ```
 
-Open `http://localhost:5173`. The viewer loads `@statelyai/sdk` from the
-project (`--sdk <dist dir>` otherwise). The hosted editor needs sign-in or
+The viewer needs `@statelyai/sdk`: install it with `npm i -D @statelyai/sdk`,
+or pass `--sdk <dist dir>`. It listens on `127.0.0.1` only. Open
+`http://127.0.0.1:5173`. The hosted editor needs sign-in or
 `STATELY_API_KEY`; `--viz <url>` selects another editor.
 
 Report each run from the tests, then run them with
-`MBT_VIEWER_URL=http://localhost:5173`:
+`MBT_VIEWER_URL=http://127.0.0.1:5173`:
 
 ```ts
 import { test } from '@playwright/test';

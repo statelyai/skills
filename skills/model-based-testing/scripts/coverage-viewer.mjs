@@ -6,7 +6,7 @@
 //   node coverage-viewer.mjs --machine <file> [--sdk <dir>] [--viz <url>] [--port <n>]
 //
 // Tests report each run with:
-//   POST http://localhost:<port>/coverage
+//   POST http://127.0.0.1:<port>/coverage
 //   { "coverage": testCoverageToJSON(coverage), "label": "<test id>" }
 //
 // --sdk is the @statelyai/sdk dist directory (default: resolved from the cwd).
@@ -14,8 +14,8 @@
 // sign-in or STATELY_API_KEY).
 
 import { createServer } from 'node:http';
-import { readFileSync, existsSync } from 'node:fs';
-import { join, resolve, extname, dirname } from 'node:path';
+import { readFileSync, statSync } from 'node:fs';
+import { join, resolve, extname, dirname, sep } from 'node:path';
 import { createRequire } from 'node:module';
 
 function arg(name, fallback) {
@@ -28,12 +28,19 @@ if (!machinePath) {
   console.error('usage: coverage-viewer.mjs --machine <file> [--sdk <dir>] [--viz <url>] [--port <n>]');
   process.exit(2);
 }
+// Loopback only: the page can contain STATELY_API_KEY.
+const host = '127.0.0.1';
 const port = Number(arg('port', '5173'));
 const viz = arg('viz', 'https://editor.stately.ai').replace(/\/+$/, '');
 let sdkDir = arg('sdk');
 if (!sdkDir) {
   const require = createRequire(join(process.cwd(), 'package.json'));
-  sdkDir = join(dirname(require.resolve('@statelyai/sdk/package.json')), 'dist');
+  try {
+    sdkDir = join(dirname(require.resolve('@statelyai/sdk/package.json')), 'dist');
+  } catch {
+    console.error('coverage-viewer: @statelyai/sdk not found. Run `npm i -D @statelyai/sdk` or pass --sdk <dist dir>.');
+    process.exit(2);
+  }
 }
 sdkDir = resolve(sdkDir);
 
@@ -131,20 +138,22 @@ const page = `<!doctype html>
 
 const types = { '.mjs': 'text/javascript', '.js': 'text/javascript', '.map': 'application/json' };
 
+// No CORS headers: the page is same-origin and tests post from Node. `/` can
+// contain STATELY_API_KEY, so other origins must not read it.
 createServer((req, res) => {
-  const url = new URL(req.url, 'http://localhost');
-  res.setHeader('Access-Control-Allow-Origin', '*');
-  if (req.method === 'OPTIONS') {
-    res.setHeader('Access-Control-Allow-Headers', 'content-type');
-    return res.end();
-  }
+  const url = new URL(req.url, `http://${host}`);
   if (url.pathname === '/') return res.end(page);
   if (url.pathname === '/machine') return res.end(readFileSync(machinePath, 'utf8'));
   if (url.pathname.startsWith('/sdk/')) {
     const file = join(sdkDir, url.pathname.slice(5));
-    if (!file.startsWith(sdkDir) || !existsSync(file)) return res.writeHead(404).end();
-    res.setHeader('Content-Type', types[extname(file)] ?? 'application/octet-stream');
-    return res.end(readFileSync(file));
+    try {
+      if (!file.startsWith(sdkDir + sep) || !statSync(file).isFile()) return res.writeHead(404).end();
+      const body = readFileSync(file);
+      res.setHeader('Content-Type', types[extname(file)] ?? 'application/octet-stream');
+      return res.end(body);
+    } catch {
+      return res.writeHead(404).end();
+    }
   }
   if (url.pathname === '/events') {
     res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
@@ -175,4 +184,4 @@ createServer((req, res) => {
     return;
   }
   res.writeHead(404).end();
-}).listen(port, () => console.log(`coverage viewer: http://localhost:${port}`));
+}).listen(port, host, () => console.log(`coverage viewer: http://${host}:${port}`));
