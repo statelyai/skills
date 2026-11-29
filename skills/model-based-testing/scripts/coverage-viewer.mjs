@@ -7,7 +7,11 @@
 //
 // Tests report each run with:
 //   POST http://127.0.0.1:<port>/coverage
-//   { "coverage": testCoverageToJSON(coverage), "label": "<test id>" }
+//   { "coverage": testCoverageToJSON(coverage), "label": "<test id>",
+//     "paths": [[{ "event": "<type>", "value": <state value after it> }, ...], ...] }
+//
+// `paths` picks the branch of a function transition that each step took.
+// Without it, a transition with several drawn branches stays uncovered.
 //
 // --sdk is the @statelyai/sdk dist directory (default: resolved from the cwd).
 // --viz is the editor base URL (default: https://editor.stately.ai, which needs
@@ -44,55 +48,13 @@ if (!sdkDir) {
 }
 sdkDir = resolve(sdkDir);
 
-// Union of everything any test run reported.
-const covered = { stateNodes: new Set(), transitions: new Set() };
-const known = { stateNodes: new Set(), transitions: new Set() };
+// Every reported run, replayed to each page. The page resolves ids against the
+// diagram, so the server keeps no coverage state of its own.
 const runs = [];
 const clients = new Set();
 
-// @xstate/test transition id ["transition", source, event, index] -> Stately edge id.
-function edgeId(id) {
-  try {
-    const [kind, source, event, index] = JSON.parse(id);
-    return kind === 'transition' ? `${source}-${event}-${index}` : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-function merge(json) {
-  const dims = json?.dimensions ?? {};
-  for (const id of dims.stateNodes?.coveredIds ?? []) covered.stateNodes.add(id);
-  for (const id of [...(dims.stateNodes?.coveredIds ?? []), ...(dims.stateNodes?.uncovered ?? [])]) known.stateNodes.add(id);
-  for (const id of dims.transitions?.coveredIds ?? []) {
-    const e = edgeId(id);
-    if (e) covered.transitions.add(e);
-  }
-  for (const id of [...(dims.transitions?.coveredIds ?? []), ...(dims.transitions?.uncovered ?? [])]) {
-    const e = edgeId(id);
-    if (e) known.transitions.add(e);
-  }
-}
-
-function snapshot() {
-  const uncovered = [
-    ...[...known.stateNodes].filter((id) => !covered.stateNodes.has(id)),
-    ...[...known.transitions].filter((id) => !covered.transitions.has(id))
-  ];
-  return {
-    covered: [...covered.stateNodes, ...covered.transitions],
-    uncovered,
-    counts: {
-      stateNodes: [covered.stateNodes.size, known.stateNodes.size],
-      transitions: [covered.transitions.size, known.transitions.size]
-    },
-    runs: runs.slice(-20)
-  };
-}
-
-function broadcast() {
-  const data = `data: ${JSON.stringify(snapshot())}\n\n`;
-  for (const res of clients) res.write(data);
+function send(res, msg) {
+  res.write(`data: ${JSON.stringify(msg)}\n\n`);
 }
 
 const page = `<!doctype html>
@@ -110,29 +72,103 @@ const page = `<!doctype html>
 <script type="module">
   import { createStatelyEmbed } from '/sdk/embed.mjs';
   const machine = await (await fetch('/machine')).text();
-  let last, loaded = false;
+  let graph;
+  const pending = [];
+  const covered = new Set();
+  const known = new Set();
+  // Edge id -> source of a transition the runs report as "unknown".
+  const unknown = new Map();
   const embed = createStatelyEmbed({
     baseUrl: ${JSON.stringify(viz)},
     apiKey: ${JSON.stringify(process.env.STATELY_API_KEY)},
     iframe: document.getElementById('viz'),
     theme: 'dark',
-    onLoaded: (graph) => { loaded = true; window.graph = graph; if (last) apply(last); }
+    onLoaded: (g) => { graph = window.graph = g; pending.splice(0).forEach(apply); render(); }
   });
   window.embed = embed;
-  embed.init({ machine, format: 'xstate', mode: 'view' });
-  const apply = async (state) => {
-    last = state;
-    document.getElementById('s').textContent = state.counts.stateNodes.join('/');
-    document.getElementById('t').textContent = state.counts.transitions.join('/');
-    const run = state.runs.at(-1);
-    document.getElementById('last').textContent = run ? 'last: ' + run.label : '';
-    const highlights = [{ kind: 'entities', ids: state.covered, color: '#22c55e', label: 'Covered' }];
-    if (state.uncovered.length) highlights.push({ kind: 'entities', ids: state.uncovered, color: '#ef4444', label: 'Not covered' });
-    if (!loaded) return;
+  embed.init({ machine, format: 'xstate', mode: 'view', settings: { validation: { showValidations: false } } });
+
+  const parse = (id) => { try { return JSON.parse(id); } catch { return []; } };
+  const edgesOf = (source, event) =>
+    graph.edges.filter((e) => e.sourceId === source && e.data?.eventType === event);
+  const all = (d) => [...(d?.coveredIds ?? []), ...(d?.uncovered ?? [])];
+
+  // State value -> ids of its active state nodes, root included.
+  function activeIds(value) {
+    const root = graph.nodes.find((n) => !n.parentId).id;
+    const ids = [root];
+    const walk = (prefix, v) => {
+      if (typeof v === 'string') ids.push(prefix + '.' + v);
+      else if (v && typeof v === 'object') for (const [k, c] of Object.entries(v)) { ids.push(prefix + '.' + k); walk(prefix + '.' + k, c); }
+    };
+    walk(root, value);
+    return ids;
+  }
+
+  // A transition id names source, event and the transition's index, not the
+  // branch a function transition took. Stately draws each branch as an edge,
+  // so a branch counts as covered only when a step reached its target. A
+  // targetless branch counts when no drawn target was reached.
+  function apply(run) {
+    if (!graph) return pending.push(run);
+    const dims = run.coverage?.dimensions ?? {};
+    for (const id of all(dims.stateNodes)) known.add(id);
+    for (const id of dims.stateNodes?.coveredIds ?? []) covered.add(id);
+    const branched = new Set();
+    for (const id of all(dims.transitions)) {
+      const [kind, source, event] = parse(id);
+      if (kind !== 'transition') continue;
+      const edges = edgesOf(source, event);
+      edges.forEach((e) => known.add(e.id));
+      if (edges.length > 1) branched.add(source + '\\n' + event);
+      else if (dims.transitions.coveredIds.includes(id)) edges.forEach((e) => covered.add(e.id));
+    }
+    // @xstate/test finds reachable states from static targets, and a function
+    // transition has none, so transitions out of states reached only through
+    // one are "unknown". Once a run covers such a source, they are uncovered.
+    for (const id of dims.transitions?.unknown ?? []) {
+      const [kind, source, event] = parse(id);
+      if (kind === 'transition') edgesOf(source, event).forEach((e) => unknown.set(e.id, source));
+    }
+    for (const steps of run.paths ?? []) {
+      let before;
+      for (const { event, value } of steps) {
+        const after = activeIds(value);
+        for (const key of branched) {
+          const [source, type] = key.split('\\n');
+          if (type !== event || (before && !before.includes(source))) continue;
+          const edges = edgesOf(source, type);
+          const hit = edges.find((e) => e.data?.transitionType !== 'targetless' && after.includes(e.targetId))
+            ?? edges.find((e) => e.data?.transitionType === 'targetless');
+          if (hit) covered.add(hit.id);
+        }
+        before = after;
+      }
+    }
+    document.getElementById('last').textContent = 'last: ' + run.label;
+    render();
+  }
+
+  async function render() {
+    if (!graph) return;
+    for (const [id, source] of unknown) if (covered.has(source)) known.add(id);
+    const edges = new Set(graph.edges.map((e) => e.id));
+    const count = (inEdges) => [...covered].filter((id) => edges.has(id) === inEdges).length + '/' + [...known].filter((id) => edges.has(id) === inEdges).length;
+    document.getElementById('s').textContent = count(false);
+    document.getElementById('t').textContent = count(true);
+    const uncovered = [...known].filter((id) => !covered.has(id));
+    const highlights = [];
+    if (covered.size) highlights.push({ kind: 'entities', ids: [...covered], color: '#22c55e', label: 'Covered' });
+    if (uncovered.length) highlights.push({ kind: 'entities', ids: uncovered, color: '#ef4444', label: 'Not covered' });
     const result = await embed.setSession({ highlights, showLegend: true });
     if (result.diagnostics?.length) console.warn('session diagnostics', result.diagnostics);
+  }
+
+  new EventSource('/events').onmessage = (e) => {
+    const msg = JSON.parse(e.data);
+    if (msg.reset) { covered.clear(); known.clear(); unknown.clear(); pending.length = 0; document.getElementById('last').textContent = ''; render(); }
+    else apply(msg);
   };
-  new EventSource('/events').onmessage = (e) => apply(JSON.parse(e.data));
   document.getElementById('reset').onclick = () => fetch('/reset', { method: 'POST' });
 </script>`;
 
@@ -157,14 +193,13 @@ createServer((req, res) => {
   }
   if (url.pathname === '/events') {
     res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
-    res.write(`data: ${JSON.stringify(snapshot())}\n\n`);
+    for (const run of runs) send(res, run);
     clients.add(res);
     return req.on('close', () => clients.delete(res));
   }
   if (url.pathname === '/reset' && req.method === 'POST') {
-    for (const s of [...Object.values(covered), ...Object.values(known)]) s.clear();
     runs.length = 0;
-    broadcast();
+    for (const client of clients) send(client, { reset: true });
     return res.end();
   }
   if (url.pathname === '/coverage' && req.method === 'POST') {
@@ -173,9 +208,9 @@ createServer((req, res) => {
     req.on('end', () => {
       try {
         const msg = JSON.parse(body);
-        merge(msg.coverage);
-        runs.push({ label: msg.label ?? `run ${runs.length + 1}` });
-        broadcast();
+        const run = { coverage: msg.coverage, paths: msg.paths, label: msg.label ?? `run ${runs.length + 1}` };
+        runs.push(run);
+        for (const client of clients) send(client, run);
         res.end();
       } catch (error) {
         res.writeHead(400).end(String(error));

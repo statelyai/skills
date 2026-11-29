@@ -42,6 +42,10 @@ Known issues in `2.0.0-beta.3` (check for a fixed release first):
   type-check (`tracing.start()` returns `Promise<Disposable>`). Pass
   `page as Page & PlaywrightPage`. Playwright does not type-check tests, so
   run `tsc --noEmit`.
+- A function transition (`E: ({ context }) => ...`) has one coverage id for
+  all of its branches, so `transitions: 1` passes when one branch ran. Give
+  each branch a distinct target state and gate on `stateNodes: 1`, or check
+  the branches in the [coverage viewer](#watch-coverage).
 
 ## Write a model test
 
@@ -128,8 +132,10 @@ Code: `/mcp`, authenticate `stately`; Codex: `codex mcp login stately`).
 ## Watch coverage
 
 `scripts/coverage-viewer.mjs` shows the model in a Stately embed and colors
-state nodes and transitions green when a run covers them and red when no run
-has.
+state nodes and transitions green when a run covers them and red when a run
+reports them uncovered. Stately draws each branch of a function transition as
+its own edge, and coverage ids do not say which branch ran, so the viewer
+matches each reported step to the branch whose target it reached.
 
 ```sh
 node <skill-dir>/scripts/coverage-viewer.mjs --machine <model file>
@@ -147,9 +153,14 @@ Report each run from the tests, then run them with
 import { test } from '@playwright/test';
 import { testCoverageToJSON } from '@xstate/test/paths';
 
-type Coverage = Parameters<typeof testCoverageToJSON>[0];
+type Result = {
+  coverage: Parameters<typeof testCoverageToJSON>[0];
+  results: readonly {
+    path: { steps: readonly { event: { type: string }; state: { value: unknown } }[] };
+  }[];
+};
 
-export async function reportCoverage(coverage: Coverage) {
+export async function reportCoverage({ coverage, results }: Result) {
   const url = process.env.MBT_VIEWER_URL;
   if (!url) return;
   await fetch(`${url}/coverage`, {
@@ -157,13 +168,16 @@ export async function reportCoverage(coverage: Coverage) {
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({
       coverage: testCoverageToJSON(coverage),
+      paths: results.map(({ path }) =>
+        path.steps.map((step) => ({ event: step.event.type, value: step.state.value }))
+      ),
       label: test.info().title
     })
   }).catch(() => {});
 }
 ```
 
-Call `reportCoverage(result.coverage)` after each `testPaths`.
+Call `reportCoverage(result)` with the result of each `testPaths`.
 
 ## Migrate from 0.x or 1.0 beta
 
