@@ -255,7 +255,9 @@ re-trace it from its cited lines.
    readable `.view.mjs` following
    [model-authoring.md](references/model-authoring.md), and run
    `sh SKILL_DIR/scripts/stately-check check Flow.tla --config Flow.cfg --view Flow.view.mjs --out NEW_RUN_DIR --json`.
-   The first TLA+ run downloads a Java runtime and TLC; see
+   The first TLA+ run downloads a Java runtime and TLC. An `everystate` on PATH
+   replaces TLC; when the user asks for everystate, set `STATELY_EVERYSTATE`
+   to its path for the run, or link the install page if it is missing. See
    [formal-checking.md](references/formal-checking.md) for runtime setup,
    projections, and timeouts.
 

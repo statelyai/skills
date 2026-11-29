@@ -212,9 +212,10 @@ proof for every value.
 For TLA+, the skill writes the spec, a TLC config, and a view that projects
 TLC's states onto a statechart, so counterexamples show up in Stately like
 native ones. It uses Java 11 or later when installed, or downloads a Java
-runtime and TLC 1.7.4 on first use, with checksums verified. Set
-`STATELY_EVERYSTATE` to an installed everystate binary to run the model
-checking with everystate instead of TLC, on Linux and macOS. To check an
+runtime and TLC 1.7.4 on first use, with checksums verified. On Linux and
+macOS, an `everystate` binary on PATH runs the model checking instead of TLC.
+`STATELY_EVERYSTATE` names another binary, and `STATELY_EVERYSTATE=0` forces
+TLC. Ask the agent to use everystate to point it at a specific binary. To check an
 existing spec:
 
 ```text

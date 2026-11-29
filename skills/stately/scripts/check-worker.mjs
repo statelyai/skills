@@ -19,7 +19,23 @@ import {
   PROGRESS_PREFIX,
   toolchainCache,
 } from './toolchain.mjs';
-import { prepareEverystate } from './everystate-tlc.mjs';
+import { everystateBinary, prepareEverystate } from './everystate-tlc.mjs';
+
+// An explicit STATELY_EVERYSTATE fails loudly. A binary found on PATH that
+// cannot be prepared falls back to TLC.
+function useEverystate(java) {
+  const binary = everystateBinary();
+  if (!binary) return undefined;
+  const prepare = () =>
+    prepareEverystate({ binary, java, cache: toolchainCache() });
+  if (process.env.STATELY_EVERYSTATE) return prepare();
+  try {
+    return prepare();
+  } catch (error) {
+    process.stderr.write(`Using TLC: ${error.message}\n`);
+    return undefined;
+  }
+}
 
 await new Promise((resolve) => {
   process.stdin.once('data', resolve);
@@ -56,13 +72,7 @@ try {
   );
   process.env.JAVA = toolchain.java;
   process.env.TLA2TOOLS = toolchain.jar;
-  const everystate = process.env.STATELY_EVERYSTATE
-    ? prepareEverystate({
-        binary: process.env.STATELY_EVERYSTATE,
-        java: toolchain.java,
-        cache: toolchainCache(),
-      })
-    : undefined;
+  const everystate = useEverystate(toolchain.java);
   if (everystate) process.env.JAVA = everystate.launcher;
   const checked = await check(spec, config);
   const walked = walk(checked.graph);

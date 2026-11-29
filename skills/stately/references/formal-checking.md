@@ -34,10 +34,16 @@ is used when available or configured by `JAVA`; otherwise an official Temurin
 its pinned SHA-256. Downloads use HTTPS and checksum validation. `TLA2TOOLS`
 selects another jar; record its actual version/digest and validate compatibility.
 `STATELY_TLC_JAVA`/`STATELY_TLC_JAR` are equivalent explicit overrides.
-`STATELY_EVERYSTATE` names an installed
+On Linux and macOS, an installed
 [everystate](https://github.com/mattzcarey/everystate) binary (MIT, tested at
-0.4.1) to run the model checking instead of TLC, on Linux and macOS. Stately
-does not download it. SANY still runs on Java to read the spec. everystate
+0.4.1) runs the model checking instead of TLC. The runner uses
+`STATELY_EVERYSTATE` when it names a binary, otherwise `everystate` on PATH.
+A binary on PATH that the runner cannot prepare falls back to TLC.
+`STATELY_EVERYSTATE=0` forces TLC. Stately does not download it. When the user
+asks to use everystate, locate the binary (a path the user gives, or
+`command -v everystate`) and set `STATELY_EVERYSTATE` to it for that run. If it
+is not installed, tell the user to install it from
+https://github.com/mattzcarey/everystate; do not download it. SANY still runs on Java to read the spec. everystate
 names a parameterized step `Bump(1)`; the runner rewrites it to TLC's `Bump`, so
 views receive the same action names. Variables in printed states can appear in
 a different order than TLC prints them. The result names `everystate` as its
