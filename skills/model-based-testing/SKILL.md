@@ -46,27 +46,46 @@ Known issues in `2.0.0-beta.3` (check for a fixed release first):
   all of its branches, so `transitions: 1` passes when one branch ran. Give
   each branch a distinct target state and gate on `stateNodes: 1`, or check
   the branches in the [coverage viewer](#watch-coverage).
+- A transition function whose branches return different shapes can widen
+  literals (`'existing'` to `string`) and fail `createMachine` overloads. Add
+  `as const`.
 
 ## Write a model test
 
 1. Write the model from requirements and existing tests, not from the code
    under test. Mark parts taken from code and ask the user to confirm them.
-2. Model only what a user can see and do, one machine per flow. Declare
+2. Model only what a user can see and do, one machine per set of screens a
+   user can move between. Declare
    `meta: types<{ requirements?: string | string[] }>()` in `schemas` to use
    `meta.requirements`. Write each `target` literally in the transition, not
-   in a helper, so the diagram draws it.
+   in a helper, and start a transition function with its `if`, so the diagram
+   draws each branch. Check that it does before trusting viewer counts.
 3. Visualize the model and confirm it with the user before writing the SUT.
 4. `projectModel(snapshot)` and `read()` return the same shape, containing
    only what the UI shows. If the UI depends on the pointer (hover), move the
-   pointer to a neutral spot after every event except hover events.
+   pointer to a neutral spot after every event except hover events. `read()`
+   uses non-waiting calls (`count`, `allTextContents`), so a missing element
+   is an observation, not a timeout. Keep transient UI such as toasts out of
+   the projection, or make sure `settle()` returns before it disappears.
 5. The SUT resets in `create()` (Playwright: `reset`), waits in `settle()`,
-   and stubs the network per event case with `mocks` or `outcomes`.
-6. Bound growing context with `stopWhen` or `serializeState`. Do not raise
-   `limit` to fix a `limit` error. Count paths before attaching a browser:
-   `testPaths` without `sut` returns `results` only.
-7. Gate with `assertTestCoverage(coverage, { transitions: 1, stateNodes: 1 })`
+   and stubs the network per event case with `mocks` or `outcomes`. Every
+   path must start from the same app state. Decide what the reset covers
+   (browser storage, server data, inboxes or other side channels the test
+   reads) and how: fresh data with unique values per path, or a restored
+   snapshot. Clean it up in `dispose`. After client-side navigation, settle
+   until requests finish and the DOM is quiet.
+6. Model an input by its kind in `cases` (`{ username: 'empty' }`,
+   `{ username: 'tooLong' }`) and let the SUT supply concrete values, such as
+   the path's own user data.
+7. Bound growing context with `stopWhen` or `serializeState`. Do not raise
+   `limit` to fix a `limit` error. For browser runs, key `serializeState` on
+   the state value plus only the context that changes which transitions are
+   enabled. Count paths before attaching a browser: `testPaths` without `sut`
+   returns `results` only, and one `testPaths` call is one test, so set its
+   timeout from the count.
+8. Gate with `assertTestCoverage(coverage, { transitions: 1, stateNodes: 1 })`
    and set `failures: true`.
-8. Put Playwright model tests under the existing `testDir` so they use the
+9. Put Playwright model tests under the existing `testDir` so they use the
    same `webServer` and projects.
 
 ## Replace end-to-end tests
@@ -75,8 +94,9 @@ Generated paths may skip a legacy test's sequence, and the projection may
 miss what it asserted. Track each legacy test in a ledger. Format and
 templates: [references/parity-ledger.md](references/parity-ledger.md).
 
-1. Inventory with each runner the project uses, not by reading files. Write
-   one file per runner:
+1. Inventory with each runner that holds end-to-end tests, not by reading
+   files, before adding model test files. Write one file per runner, and pass
+   file filters to replace a subset:
 
    ```sh
    npx playwright test --list --reporter=json > e2e-inventory.playwright.json
@@ -84,7 +104,8 @@ templates: [references/parity-ledger.md](references/parity-ledger.md).
    ```
 
 2. `node <skill-dir>/scripts/parity-check.mjs --inventory e2e-inventory.playwright.json --inventory e2e-inventory.vitest.json --init > e2e-parity.json`.
-   Pass the same `--inventory` flags in step 6.
+   Pass the same `--inventory` flags in step 6. Write the model test after
+   this, since it imports the ledger.
 3. For each test, read the body, hooks, fixtures, and page objects. Record
    its user actions as `events` (setup goes in `input`, reset, or `mocks`),
    each assertion with `afterStep` and its `oracle`, and a `status`:
@@ -95,12 +116,18 @@ templates: [references/parity-ledger.md](references/parity-ledger.md).
    Extend the model or projection until every assertion has an oracle. Never
    weaken an assertion. A test with no `expect` asserts that its actions
    succeed: quote the action as `legacy` and use the oracle that fails when
-   the action has no effect.
+   the action has no effect. One event can group a fill and its submit when
+   no assertion falls between them.
 4. Replay each mapped entry with `testPaths(machine, { fromEvents })`. On
-   `Path diverged`, fix the model or adapter, not the ledger.
+   `Path diverged`, fix the model or adapter, not the ledger. The default
+   Playwright oracles also fail on console errors and 4xx responses. If the
+   legacy tests pass despite existing ones, set `oracles` explicitly (for
+   example `{ pageError: true, http: 500, unhandledRejection: true }`) and
+   report those errors.
 5. Add generated coverage (`pathGenerator: 'edges'`) with `assertTestCoverage`.
 6. `node <skill-dir>/scripts/parity-check.mjs --inventory <each inventory> --ledger e2e-parity.json`
    must exit 0. A residual test missing from the inventory fails the check.
+   The check is structural: the replays in step 4 must also pass.
 7. Negative controls: for each assertion, change what the application shows
    (edit the app, a mock, or fixture data) so the value first differs at the
    asserted step, and confirm the replay fails there. The replay stops at the
@@ -113,6 +140,7 @@ templates: [references/parity-ledger.md](references/parity-ledger.md).
    executes is a gap.
 9. Run both suites in CI under the legacy suite's browser projects. After a
    green run, delete mapped tests, keep residual ones, and commit the ledger.
+   Without CI access, keep the legacy tests and report.
 
 Usually residual: screenshots, accessibility audits, exact request payloads,
 analytics, performance, copy not in the projection, multiple tabs or users.
@@ -122,6 +150,9 @@ analytics, performance, copy not in the projection, multiple tabs or users.
 - `visualize_machine` with `{ machine: "<model source>", format: "xstate" }`.
   In a terminal, add `presentation: "unicode"` and show the diagram in a code
   block.
+- Several models: one `visualize_machines` call with all of them (up to 20),
+  each with a stable machine id. Reuse the returned `workspaceId` to add or
+  update models.
 - A failure: `open_stately_editor` with the trace's events as
   `session.simulation`.
 - Coverage while tests run: see [Watch coverage](#watch-coverage).
@@ -186,6 +217,6 @@ new ones pass with equal or higher state node coverage.
 
 ## Report
 
-Model file and Stately link, test command and result, coverage summary. For a
-replacement, add the parity check output, the negative controls that ran, and
-the residual tests.
+Model files and Stately links (or a viewer screenshot), test command and
+result, coverage summary. For a replacement, add the parity check output, the
+negative controls that ran, and the residual tests.
