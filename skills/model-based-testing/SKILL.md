@@ -60,13 +60,20 @@ Known issues in `2.0.0-beta.3` (check for a fixed release first):
    only what the UI shows. If the UI depends on the pointer (hover), move the
    pointer to a neutral spot after every event except hover events.
 5. The SUT resets in `create()` (Playwright: `reset`), waits in `settle()`,
-   and stubs the network per event case with `mocks` or `outcomes`.
-6. Bound growing context with `stopWhen` or `serializeState`. Do not raise
+   and stubs the network per event case with `mocks` or `outcomes`. Every
+   path must start from the same app state. Decide what the reset covers
+   (browser storage, server data, inboxes or other side channels the test
+   reads) and how: fresh data with unique values per path, or a restored
+   snapshot.
+6. Model an input by its kind in `cases` (`{ username: 'empty' }`,
+   `{ username: 'tooLong' }`) and let the SUT supply concrete values, such as
+   the path's own user data.
+7. Bound growing context with `stopWhen` or `serializeState`. Do not raise
    `limit` to fix a `limit` error. Count paths before attaching a browser:
    `testPaths` without `sut` returns `results` only.
-7. Gate with `assertTestCoverage(coverage, { transitions: 1, stateNodes: 1 })`
+8. Gate with `assertTestCoverage(coverage, { transitions: 1, stateNodes: 1 })`
    and set `failures: true`.
-8. Put Playwright model tests under the existing `testDir` so they use the
+9. Put Playwright model tests under the existing `testDir` so they use the
    same `webServer` and projects.
 
 ## Replace end-to-end tests
