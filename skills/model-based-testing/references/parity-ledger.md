@@ -45,7 +45,7 @@
 | `events` | `mapped` | Model events in legacy order, with the payloads or case kinds the test used. `[]` checks only the initial state |
 | `assertions[].legacy` | `mapped` | The legacy assertion, quoted |
 | `assertions[].afterStep` | `mapped` | Events sent before the assertion; `0` is the initial state |
-| `assertions[].oracle` | `mapped` | `projectModel.<key>`, `states.<state>`, `invariant:<name>`, or `check:<name>` |
+| `assertions[].oracle` | `mapped` | `projectModel.<key>`, `states.<state>` (also server-side checks), `invariant:<name>`, `check:<name>`, or `setup:<name>` (a precondition `reset` or an event creates) |
 | `reason` | `residual`, `dropped` | Why the model does not cover it |
 | `keptIn` | `residual` | Where the legacy test still runs |
 | `approvedBy` | `dropped` | The person who approved dropping it |
