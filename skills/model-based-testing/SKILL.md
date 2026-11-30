@@ -218,5 +218,5 @@ new ones pass with equal or higher state node coverage.
 ## Report
 
 Model files and Stately links (or a viewer screenshot), test command and
-result, coverage summary. For a replacement, add the parity check output, the negative controls that ran, and
-the residual tests.
+result, coverage summary. For a replacement, add the parity check output, the
+negative controls that ran, and the residual tests.
