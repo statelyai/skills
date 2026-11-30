@@ -150,6 +150,9 @@ analytics, performance, copy not in the projection, multiple tabs or users.
 - `visualize_machine` with `{ machine: "<model source>", format: "xstate" }`.
   In a terminal, add `presentation: "unicode"` and show the diagram in a code
   block.
+- Several models: one `visualize_machines` call with all of them (up to 20),
+  each with a stable machine id. Reuse the returned `workspaceId` to add or
+  update models.
 - A failure: `open_stately_editor` with the trace's events as
   `session.simulation`.
 - Coverage while tests run: see [Watch coverage](#watch-coverage).
@@ -214,6 +217,6 @@ new ones pass with equal or higher state node coverage.
 
 ## Report
 
-Model file and Stately link (or a viewer screenshot), test command and result, coverage summary. For a
-replacement, add the parity check output, the negative controls that ran, and
+Model files and Stately links (or a viewer screenshot), test command and
+result, coverage summary. For a replacement, add the parity check output, the negative controls that ran, and
 the residual tests.
