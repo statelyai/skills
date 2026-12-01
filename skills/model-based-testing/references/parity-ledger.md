@@ -140,6 +140,13 @@ zero. The fixture's `failedAt` counts stable observations from one.
   "kind": "control",
   "outcome": "diverged",
   "assertion": 0,
+  "events": [
+    { "type": "FILL_EMAIL", "value": "ada@example.com" },
+    { "type": "FILL_PASSWORD", "value": "nope" },
+    { "type": "SUBMIT" },
+    { "type": "FILL_PASSWORD", "value": "hunter2" },
+    { "type": "SUBMIT" }
+  ],
   "afterStep": 3,
   "oracle": "projectModel.error"
 }

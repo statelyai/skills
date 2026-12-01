@@ -19,14 +19,14 @@ const inventory = {
 };
 const records = entry.projects.flatMap((project) => [
   { id, project, kind: 'replay', outcome: 'passed', events: entry.events },
-  { id, project, kind: 'control', outcome: 'diverged', assertion: 0, afterStep: 1, oracle: 'projectModel.count' }
+  { id, project, kind: 'control', outcome: 'diverged', events: entry.events, assertion: 0, afterStep: 1, oracle: 'projectModel.count' }
 ]);
 
-function check({ baseline = inventory, evidence = records, init = false } = {}) {
+function check({ baseline = inventory, evidence = records, init = false, ledgerEntry = entry } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'mbt-parity-'));
   try {
     for (const [name, data] of Object.entries({
-      baseline, evidence, ledger: { version: 2, tests: [entry] }
+      baseline, evidence, ledger: { version: 2, tests: [ledgerEntry] }
     })) {
       writeFileSync(join(dir, name), JSON.stringify(data));
     }
@@ -108,4 +108,21 @@ test('requires concrete Vitest cases and accepts their execution report', () => 
     ['publish.test.ts > Publish > npm 10 > rejects duplicates', ['e2e']],
     ['publish.test.ts > Publish > pnpm 12 > rejects duplicates', ['e2e']]
   ]);
+});
+
+test('normalizes an unnamed Playwright project in the inventory and evidence', () => {
+  const baseline = structuredClone(inventory);
+  baseline.suites[0].specs[0].tests = [{ projectName: '' }];
+  const initialized = check({ baseline, init: true });
+  assert.deepEqual(JSON.parse(initialized.stdout).tests[0].projects, [null]);
+  const evidence = records.filter((row) => row.project === 'chromium').map((row) => ({ ...row, project: '' }));
+  const result = check({ baseline, evidence, ledgerEntry: { ...entry, projects: [null] } });
+  assert.equal(result.status, 0, result.stdout);
+});
+
+test('rejects control evidence recorded with a different event sequence', () => {
+  const evidence = records.map((row) => row.kind === 'control' ? { ...row, events: [{ type: 'OLD' }] } : row);
+  const result = check({ evidence });
+  assert.equal(result.status, 1, result.stdout);
+  assert.match(result.stdout, /control.*ledger events/);
 });

@@ -106,7 +106,7 @@ function inventoryRecords(data) {
   fail('unrecognized inventory format');
 }
 
-const projectKey = (project) => project ?? null;
+const projectKey = (project) => project === '' ? null : project ?? null;
 const projectLabel = (project) => project ?? '(unnamed project)';
 
 function projectsById(records) {
@@ -182,7 +182,7 @@ for (const path of args('evidence')) {
         (row.kind !== 'replay' && row.kind !== 'control')) {
       fail('invalid execution record; expected id, project, and replay or control kind');
     }
-    const key = JSON.stringify([row.id, row.project]);
+    const key = JSON.stringify([row.id, projectKey(row.project)]);
     const cases = receipts.get(key) ?? [];
     cases.push(row);
     receipts.set(key, cases);
@@ -202,7 +202,7 @@ for (const [i, entry] of ledger.tests.entries()) {
   if (byId.has(entry.id)) errors.push(`${where}: duplicate entry`);
   byId.set(entry.id, entry);
 
-  const projects = entry.projects;
+  const projects = Array.isArray(entry.projects) ? entry.projects.map(projectKey) : entry.projects;
   if (!Array.isArray(projects) || projects.length === 0 ||
       projects.some((project) => project !== null && typeof project !== 'string') ||
       new Set(projects).size !== projects.length) {
@@ -254,8 +254,9 @@ for (const [i, entry] of ledger.tests.entries()) {
         for (const [index, assertion] of entry.assertions.entries()) {
           const controls = evidence.filter((row) => row.kind === 'control' && row.assertion === index);
           if (controls.length !== 1 || controls[0].outcome !== 'diverged' ||
-              controls[0].afterStep !== assertion.afterStep || controls[0].oracle !== assertion.oracle) {
-            errors.push(`${context}: control ${index} must diverge at step ${assertion.afterStep} for oracle ${assertion.oracle}`);
+              controls[0].afterStep !== assertion.afterStep || controls[0].oracle !== assertion.oracle ||
+              !isDeepStrictEqual(controls[0].events, entry.events)) {
+            errors.push(`${context}: control ${index} must diverge at step ${assertion.afterStep} for oracle ${assertion.oracle} using the ledger events`);
           }
         }
       }
