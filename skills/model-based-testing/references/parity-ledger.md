@@ -19,8 +19,16 @@
         { "type": "SUBMIT" }
       ],
       "assertions": [
-        { "legacy": "expect(page.getByRole('alert')).toHaveText('Wrong password')", "afterStep": 3, "oracle": "projectModel.error" },
-        { "legacy": "expect(page).toHaveURL('/welcome')", "afterStep": 5, "oracle": "projectModel.screen" }
+        {
+          "legacy": "expect(page.getByRole('alert')).toHaveText('Wrong password')",
+          "afterStep": 3,
+          "oracle": "projectModel.error"
+        },
+        {
+          "legacy": "expect(page).toHaveURL('/welcome')",
+          "afterStep": 5,
+          "oracle": "projectModel.screen"
+        }
       ]
     },
     {
@@ -41,18 +49,18 @@
 }
 ```
 
-| Field | Required for | Value |
-| --- | --- | --- |
-| `id` | all | `<file> > <describe titles> > <test title>`, as the inventory prints it (Playwright paths are relative to `testDir`) |
-| `projects` | all | Original runner project names. Use `null` for an unnamed project. |
-| `status` | all | `mapped`, `residual`, or `dropped` (`--init` writes `todo`, which fails) |
-| `events` | `mapped` | Model events in legacy order, with the payloads or case kinds the test used. `[]` checks only the initial state |
-| `assertions[].legacy` | `mapped` | The legacy assertion, quoted |
-| `assertions[].afterStep` | `mapped` | Events sent before the assertion; `0` is the initial state |
-| `assertions[].oracle` | `mapped` | `projectModel.<key>`, `states.<state>` (also server-side checks), `invariant:<name>`, `check:<name>`, or `setup:<name>` (a precondition `reset` or an event creates) |
-| `reason` | `residual`, `dropped` | Why the model does not cover it |
-| `keptIn` | `residual` | Where the legacy test still runs |
-| `approvedBy` | `dropped` | The person who approved dropping it |
+| Field                    | Required for          | Value                                                                                                                                                                |
+| ------------------------ | --------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `id`                     | all                   | `<file> > <describe titles> > <test title>`, as the inventory prints it (Playwright paths are relative to `testDir`)                                                 |
+| `projects`               | all                   | Original runner project names. Use `null` for an unnamed project.                                                                                                    |
+| `status`                 | all                   | `mapped`, `residual`, or `dropped` (`--init` writes `todo`, which fails)                                                                                             |
+| `events`                 | `mapped`              | Model events in legacy order, with the payloads or case kinds the test used. `[]` checks only the initial state                                                      |
+| `assertions[].legacy`    | `mapped`              | The legacy assertion, quoted                                                                                                                                         |
+| `assertions[].afterStep` | `mapped`              | Events sent before the assertion; `0` is the initial state                                                                                                           |
+| `assertions[].oracle`    | `mapped`              | `projectModel.<key>`, `states.<state>` (also server-side checks), `invariant:<name>`, `check:<name>`, or `setup:<name>` (a precondition `reset` or an event creates) |
+| `reason`                 | `residual`, `dropped` | Why the model does not cover it                                                                                                                                      |
+| `keptIn`                 | `residual`            | Where the legacy test still runs                                                                                                                                     |
+| `approvedBy`             | `dropped`             | The person who approved dropping it                                                                                                                                  |
 
 For generated data (faker, random ids), record the value the test used and
 make the model accept any generated value.
@@ -60,21 +68,21 @@ make the model accept any generated value.
 ## Vitest
 
 ```ts
-import { test } from 'vitest';
-import type { EventFrom } from 'xstate';
-import { testPaths } from '@xstate/test/paths';
-import { loginMachine } from './login.machine';
-import { sut } from './login.sut';
-import ledger from './e2e-parity.json';
+import { test } from "vitest";
+import type { EventFrom } from "xstate";
+import { testPaths } from "@xstate/test/paths";
+import { loginMachine } from "./login.machine";
+import { sut } from "./login.sut";
+import ledger from "./e2e-parity.json";
 
 type Event = EventFrom<typeof loginMachine>;
 
-for (const entry of ledger.tests.filter((t) => t.status === 'mapped')) {
+for (const entry of ledger.tests.filter((t) => t.status === "mapped")) {
   test(`parity: ${entry.id}`, async () => {
     await testPaths(loginMachine, {
       fromEvents: entry.events as Event[],
       strictReplay: true,
-      sut
+      sut,
     });
   });
 }
@@ -83,28 +91,31 @@ for (const entry of ledger.tests.filter((t) => t.status === 'mapped')) {
 ## Playwright
 
 ```ts
-import { test } from '@playwright/test';
-import type { EventFrom } from 'xstate';
-import { testPaths } from '@xstate/test/paths';
-import { createPlaywrightSut } from '@xstate/test/playwright';
-import { loginMachine } from './login.machine';
-import { loginPage } from './login.page';
-import ledger from './e2e-parity.json' with { type: 'json' };
+import { test } from "@playwright/test";
+import type { EventFrom } from "xstate";
+import { testPaths } from "@xstate/test/paths";
+import { createPlaywrightSut } from "@xstate/test/playwright";
+import { loginMachine } from "./login.machine";
+import { loginPage } from "./login.page";
+import ledger from "./e2e-parity.json" with { type: "json" };
 
 type Event = EventFrom<typeof loginMachine>;
 
-for (const entry of ledger.tests.filter((t) => t.status === 'mapped')) {
+for (const entry of ledger.tests.filter((t) => t.status === "mapped")) {
   test(`parity: ${entry.id}`, async ({ page }, testInfo) => {
     await testPaths(loginMachine, {
       fromEvents: entry.events as Event[],
       strictReplay: true,
-      sut: createPlaywrightSut(page, { ...loginPage, testInfo })
+      sut: createPlaywrightSut(page, { ...loginPage, testInfo }),
     });
-    await testInfo.attach('mbt-parity', {
+    await testInfo.attach("mbt-parity", {
       body: JSON.stringify({
-        id: entry.id, kind: 'replay', outcome: 'passed', events: entry.events
+        id: entry.id,
+        kind: "replay",
+        outcome: "passed",
+        events: entry.events,
       }),
-      contentType: 'application/json'
+      contentType: "application/json",
     });
   });
 }
@@ -167,9 +178,9 @@ Reset backend data separately. This wrapper also closes the context if
 adapter setup throws.
 
 ```ts
-import type { Browser, BrowserContextOptions, Page } from '@playwright/test';
-import { createPlaywrightSut } from '@xstate/test/playwright';
-import { loginPage } from './login.page';
+import type { Browser, BrowserContextOptions, Page } from "@playwright/test";
+import { createPlaywrightSut } from "@xstate/test/playwright";
+import { loginPage } from "./login.page";
 
 const pageSut = (page: Page) => createPlaywrightSut(page, loginPage);
 
@@ -188,13 +199,13 @@ function freshSut(browser: Browser, options: BrowserContextOptions): ReturnType<
             } finally {
               await context.close();
             }
-          }
+          },
         };
       } catch (error) {
         await context.close();
         throw error;
       }
-    }
+    },
   };
 }
 ```
@@ -215,14 +226,14 @@ const { results, coverage } = await testPaths(commentMachine, {
     maxStepsPerPath: 4,
     requirements: {
       recovery: [
-        ({ event }) => event.type === 'INVALID',
-        ({ event, snapshot }) => event.type === 'VALID' && snapshot.matches('recovered'),
-        ({ event }) => event.type === 'RELOAD'
+        ({ event }) => event.type === "INVALID",
+        ({ event, snapshot }) => event.type === "VALID" && snapshot.matches("recovered"),
+        ({ event }) => event.type === "RELOAD",
       ],
       directPublish: ({ event, snapshot }) =>
-        event.type === 'VALID' && snapshot.matches('published')
-    }
-  }
+        event.type === "VALID" && snapshot.matches("published"),
+    },
+  },
 });
 assertTestCoverage(coverage, { requirements: 1, sutComparisons: 1 });
 console.log({ paths: results.length, comparisons: coverage.sutComparisons });
