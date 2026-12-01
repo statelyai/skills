@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Checks that every legacy end-to-end test has a parity ledger entry, and that
-// each entry is complete enough to delete the legacy test safely.
+// each mapped assertion has execution evidence in every original project.
 //
 // Usage:
 //   node parity-check.mjs --inventory <baseline>... --ledger <file> --evidence <file>...
@@ -12,7 +12,7 @@
 //
 // Inventory formats (detected automatically):
 //   - Playwright: `npx playwright test --list --reporter=json > inventory.json`
-//   - Vitest:     `npx vitest list <dir> --json=inventory.json`
+//   - Vitest:     `npx vitest list <dir> --json=inventory.json` or a JSON run report
 //   - Generic:    a JSON array of { "id": "..." } or { "file": "...", "name": "..." }
 //
 // Exit codes: 0 = parity complete, 1 = gaps found, 2 = bad input.
@@ -79,12 +79,27 @@ function inventoryRecords(data) {
     for (const fileSuite of data.suites) walk(fileSuite, [], true);
     return records;
   }
+  // Vitest's JSON reporter includes the runtime-expanded title hierarchy.
+  if (data && Array.isArray(data.testResults)) {
+    return data.testResults.flatMap((file) =>
+      (file.assertionResults ?? []).map((assertion) => ({
+        id: testId(file.name, [...assertion.ancestorTitles, assertion.title]),
+        project: assertion.projectName ?? file.projectName ?? null
+      }))
+    );
+  }
   if (Array.isArray(data)) {
     return data.map((entry, i) => {
       if (typeof entry === 'string') return { id: entry };
       const project = entry.projectName ?? entry.project ?? null;
       if (entry.id) return { id: entry.id, project };
-      if (entry.file && entry.name) return { id: testId(entry.file, [entry.name]), project };
+      if (entry.file && entry.name) {
+        // Vitest's static listing can retain describe.each title templates.
+        if (entry.location && /(?:^| > )\$[\w.]+(?: |$)|(?<!%)%[sdifjoOp#]/.test(entry.name)) {
+          fail(`unexpanded runner title "${entry.name}"; use the JSON execution report with concrete cases`);
+        }
+        return { id: testId(entry.file, [entry.name]), project };
+      }
       fail(`inventory entry ${i} has no "id" or "file" and "name"`);
     });
   }
@@ -111,6 +126,7 @@ function readInventory(paths) {
 }
 
 const inventory = readInventory(inventoryPaths);
+if (inventory.size === 0) fail('baseline inventory contains no tests');
 
 if (init) {
   const tests = [...inventory].map(([id, projects]) => ({

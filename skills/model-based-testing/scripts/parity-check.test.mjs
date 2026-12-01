@@ -83,3 +83,29 @@ test('counts only attachments from passing Playwright cases', () => {
   assert.equal(failed.status, 1, failed.stdout);
   assert.match(failed.stdout, /firefox.*missing.*replay/);
 });
+
+test('requires concrete Vitest cases and accepts their execution report', () => {
+  const file = 'publish.test.ts';
+  const unresolved = check({
+    init: true,
+    baseline: [{ file, name: 'Publish > $name > rejects duplicates', location: { line: 1 } }]
+  });
+  assert.equal(unresolved.status, 2);
+  assert.match(unresolved.stderr, /unexpanded runner title/);
+  assert.equal(check({
+    init: true,
+    baseline: [{ file, name: 'Publish with %s', location: { line: 1 } }]
+  }).status, 2);
+
+  const expanded = check({
+    init: true,
+    baseline: { testResults: [{ name: file, assertionResults: ['npm 10', 'pnpm 12'].map((name) => ({
+      ancestorTitles: ['Publish', name], title: 'rejects duplicates', projectName: 'e2e'
+    })) }] }
+  });
+  assert.equal(expanded.status, 0, expanded.stderr);
+  assert.deepEqual(JSON.parse(expanded.stdout).tests.map(({ id, projects }) => [id, projects]), [
+    ['publish.test.ts > Publish > npm 10 > rejects duplicates', ['e2e']],
+    ['publish.test.ts > Publish > pnpm 12 > rejects duplicates', ['e2e']]
+  ]);
+});

@@ -113,10 +113,14 @@ for (const entry of ledger.tests.filter((t) => t.status === 'mapped')) {
 `loginPage` holds `reset`, `events`, `read`, `projectModel`, and `mocks`.
 Share it with the generated test so both observe the page the same way.
 
-
 ## Execution evidence
 
-Keep the original runner listings and pass them as `--inventory`. Collect
+Keep the original runner listings and pass them as `--inventory`. If a
+Vitest run report omits project names, run each named project separately
+and set `projectName` on its file records from the project filter used for
+that run. Use `null` for a runner without named projects.
+
+Collect
 fresh execution evidence in the same browser or runner projects. Pass
 Playwright's JSON run report to `--evidence`, with an `mbt-parity` attachment
 on each passing replay and control. The checker reads the project from the
@@ -146,3 +150,78 @@ that listing as `--current-inventory`. Run the check before removing mapped
 cases and again against the post-removal listing for residual cases.
 Reinitialize version 1 ledgers from the preserved original reports and copy
 each existing mapping into its version 2 entry.
+
+## Fresh browser contexts
+
+Use a fresh context for each SUT session when paths depend on browser
+history, storage, permissions, or authentication state. Pass the original
+project's context settings, including viewport and storage state when used.
+Reset backend data separately. This wrapper also closes the context if
+adapter setup throws.
+
+```ts
+import type { Browser, BrowserContextOptions, Page } from '@playwright/test';
+import { createPlaywrightSut } from '@xstate/test/playwright';
+import { loginPage } from './login.page';
+
+const pageSut = (page: Page) => createPlaywrightSut(page, loginPage);
+
+function freshSut(browser: Browser, options: BrowserContextOptions): ReturnType<typeof pageSut> {
+  return {
+    projectModel: loginPage.projectModel,
+    async create(input) {
+      const context = await browser.newContext(options);
+      try {
+        const session = await pageSut(await context.newPage()).create(input);
+        return {
+          ...session,
+          async dispose(outcome) {
+            try {
+              await session.dispose?.(outcome);
+            } finally {
+              await context.close();
+            }
+          }
+        };
+      } catch (error) {
+        await context.close();
+        throw error;
+      }
+    }
+  };
+}
+```
+
+## Plan fewer paths
+
+Use `cover.requirements` when starting a browser, seeding a fixture, or
+resetting a backend dominates runtime. Name each required behavior and
+use an array of step predicates for a sequence. Run exact legacy replays
+separately. Measure the planned path count and check the required coverage
+again after running against the app.
+
+```ts
+const { results, coverage } = await testPaths(commentMachine, {
+  sut,
+  cover: {
+    maxPaths: 2,
+    maxStepsPerPath: 4,
+    requirements: {
+      recovery: [
+        ({ event }) => event.type === 'INVALID',
+        ({ event, snapshot }) => event.type === 'VALID' && snapshot.matches('recovered'),
+        ({ event }) => event.type === 'RELOAD'
+      ],
+      directPublish: ({ event, snapshot }) =>
+        event.type === 'VALID' && snapshot.matches('published')
+    }
+  }
+});
+assertTestCoverage(coverage, { requirements: 1, sutComparisons: 1 });
+console.log({ paths: results.length, comparisons: coverage.sutComparisons });
+```
+
+This example covers two named behaviors. If the original campaign also
+requires other transitions, name them in the plan and assert the same
+transition coverage. With an older package, check `coverage.sutComparisons`
+directly.

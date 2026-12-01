@@ -72,8 +72,10 @@ Known issues in `2.0.0-beta.3` (check for a fixed release first):
    path must start from the same app state. Decide what the reset covers
    (browser storage, server data, inboxes or other side channels the test
    reads) and how: fresh data with unique values per path, or a restored
-   snapshot. Clean it up in `dispose`. After client-side navigation, settle
-   until requests finish and the DOM is quiet.
+   snapshot. For history, storage, and session tests, use a
+   [fresh browser context per path](references/parity-ledger.md#fresh-browser-contexts).
+   Close it in `dispose`. Wait for an observable outcome or app readiness
+   signal before comparing an observation.
 6. Model an input by its kind in `cases` (`{ username: 'empty' }`,
    `{ username: 'tooLong' }`) and let the SUT supply concrete values, such as
    the path's own user data.
@@ -88,7 +90,8 @@ Known issues in `2.0.0-beta.3` (check for a fixed release first):
    then assert coverage after the run. With older packages, explicitly check
    that `coverage.transitions.unknown` and `coverage.stateNodes.unknown`
    are empty. Check required named event cases and require positive
-   `coverage.sutComparisons` when using projections. Use `failures: true`
+   `coverage.sutComparisons` when using projections. On versions that support
+   it, set `sutComparisons: 1` in `assertTestCoverage`. Use `failures: true`
    through the main package entry point.
 9. Put Playwright model tests under the existing `testDir` so they use the
    same `webServer` and projects.
@@ -108,12 +111,19 @@ templates: [references/parity-ledger.md](references/parity-ledger.md).
    npx vitest list e2e --json=e2e-inventory.vitest.json
    ```
 
+   Check that every browser project and parameterized case is present. If a
+   Vitest listing retains titles such as `$name`, run the selected legacy
+   suite with `vitest run --reporter=json --outputFile=e2e-inventory.vitest.json`
+   and use that report. For runners without a supported inventory format,
+   export the expanded cases as `{ id, project }` records.
+
 2. `node <skill-dir>/scripts/parity-check.mjs --inventory e2e-inventory.playwright.json --inventory e2e-inventory.vitest.json --init > e2e-parity.json`.
    Keep those original inventories. The ledger records every browser or
    runner project per case. Write the model test after generating the ledger.
 3. For each test, read the body, hooks, fixtures, and page objects. Record
    its user actions as `events` (setup goes in `input`, reset, or `mocks`),
    each assertion with `afterStep` and its `oracle`, and a `status`:
+   Preserve the action channel, such as a hydrated form or a native form POST.
    - `mapped`: covered by the model test.
    - `residual`: the model cannot express it; the legacy test stays (`keptIn`).
    - `dropped`: only with the user's approval (`approvedBy`).
@@ -134,6 +144,8 @@ templates: [references/parity-ledger.md](references/parity-ledger.md).
    example `{ pageError: true, http: 500, unhandledRejection: true }`) and
    report those errors.
 5. Add generated coverage (`pathGenerator: 'edges'`) with `assertTestCoverage`.
+   If setup dominates browser time, [plan fewer paths](references/parity-ledger.md#plan-fewer-paths)
+   with `cover.requirements`. Keep the same coverage gates and exact replays.
 6. For each legacy assertion, change observable application output in the app,
    mock, or fixture. Confirm the replay first diverges at the assertion's
    step and that the mapped oracle detects the changed value. Mark the test

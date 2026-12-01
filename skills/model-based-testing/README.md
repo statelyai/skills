@@ -40,7 +40,8 @@ The agent inventories the existing tests with each runner, records every test
 in a ledger as `mapped`, `residual`, or `dropped`, and replays each mapped test
 against the model. It deletes a legacy test only after the parity check passes
 and every project has a passing replay and negative controls for the mapped
-assertions. Tests the model cannot express, such as screenshots or accessibility
+assertions. Use runtime-expanded cases when a listing retains parameter
+placeholders. Tests the model cannot express, such as screenshots or accessibility
 audits, stay as they are.
 
 ### Watch coverage
@@ -70,6 +71,7 @@ nodes and transitions green and uncovered ones red as tests report runs.
 | `references/parity-ledger.md` | Ledger format and templates for replacing end-to-end tests |
 | `scripts/parity-check.mjs`    | Checks the ledger against inventories and execution evidence      |
 | `scripts/coverage-viewer.mjs` | Local server that shows live coverage on the model         |
+| `scripts/parity-check.test.mjs` | Regression tests for the parity checker |
 | `evals/`                      | Evaluation prompts                                         |
 
 ## Related skills
