@@ -28,7 +28,7 @@ Write a model-based test for the login page.
 
 The agent writes the model from requirements and existing tests, shows it in
 Stately for you to confirm, then writes the system under test and gates on
-transition and state node coverage.
+transition and state node coverage with no unknown entries.
 
 ### Replace end-to-end tests
 
@@ -39,8 +39,9 @@ Replace our Playwright tests for checkout with a model-based test without losing
 The agent inventories the existing tests with each runner, records every test
 in a ledger as `mapped`, `residual`, or `dropped`, and replays each mapped test
 against the model. It deletes a legacy test only after the parity check passes
-and a negative control confirms the model test fails when the application
-changes. Tests the model cannot express, such as screenshots or accessibility
+and every project has a passing replay and negative controls for the mapped
+assertions. Use runtime-expanded cases when a listing retains parameter
+placeholders. Tests the model cannot express, such as screenshots or accessibility
 audits, stay as they are.
 
 ### Watch coverage
@@ -68,8 +69,9 @@ nodes and transitions green and uncovered ones red as tests report runs.
 | ----------------------------- | ---------------------------------------------------------- |
 | `SKILL.md`                    | Setup, model test, replacement, and reporting workflow     |
 | `references/parity-ledger.md` | Ledger format and templates for replacing end-to-end tests |
-| `scripts/parity-check.mjs`    | Checks the ledger against the test runner inventories      |
+| `scripts/parity-check.mjs`    | Checks the ledger against inventories and execution evidence      |
 | `scripts/coverage-viewer.mjs` | Local server that shows live coverage on the model         |
+| `scripts/parity-check.test.mjs` | Regression tests for the parity checker |
 | `evals/`                      | Evaluation prompts                                         |
 
 ## Related skills

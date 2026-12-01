@@ -9,9 +9,9 @@
       "expectations": [
         "The answer inventories tests with `npx playwright test --list --reporter=json` rather than by reading or globbing files.",
         "The answer creates or uses a per-test parity ledger with mapped, residual, and dropped statuses.",
-        "The answer replays each legacy test's exact event sequence (for example with `testPaths(machine, { fromEvents })`) instead of relying only on generated shortest paths.",
+        "The answer replays each legacy test's exact event sequence (for example with `testPaths(machine, { fromEvents, strictReplay: true })`) instead of relying only on generated shortest paths.",
         "The answer maps each legacy assertion to an oracle such as a `projectModel` key or `states` assertion.",
-        "The answer includes a negative control that proves the new oracles fail when the observed value is wrong.",
+        "The answer records a passing replay and each negative control per original runner project, with evidence of divergence at the mapped event and oracle.",
         "The answer keeps tests the model cannot express (screenshots, accessibility, exact request payloads) as residual instead of deleting them.",
         "The answer does not mark any test as dropped without the user's approval.",
         "The answer visualizes the model in Stately or says how to."
@@ -28,7 +28,7 @@
         "The answer shows or links the model in Stately with `visualize_machine` before or alongside writing the SUT adapter.",
         "`projectModel` and `read()` return the same shape and include only values the UI shows.",
         "Server validation errors are modeled as event cases or outcomes with stubs, not real network calls.",
-        "The test gates coverage with `assertTestCoverage` and reports coverage as relative to the supplied event cases."
+        "The test rejects unknown gated coverage, checks that the paired SUT observations ran, and reports coverage relative to the supplied event cases."
       ]
     },
     {
