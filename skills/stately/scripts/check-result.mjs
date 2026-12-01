@@ -276,6 +276,8 @@ export function resultToXGraph(input, { resultRef } = {}) {
         result.kind === 'summary-only'
           ? 'Check results'
           : 'Checked configurations',
+      // Explicit types keep the semantic view hash stable after editor normalization.
+      type: result.states.length ? 'compound' : 'atomic',
       initialId:
         starts.length === 0
           ? null
@@ -293,6 +295,7 @@ export function resultToXGraph(input, { resultRef } = {}) {
       parentId: id,
       data: {
         key: state.id,
+        type: 'atomic',
         description: JSON.stringify(state.variables, null, 2),
         ...(state.violations.length ? { color: 'red' } : {}),
         meta: { '@statelyai.checkState': state },
@@ -313,7 +316,7 @@ export function resultToXGraph(input, { resultRef } = {}) {
     nodes.push({
       id: `${id}_initial`,
       parentId: id,
-      data: { key: 'Choose initial configuration' },
+      data: { key: 'Choose initial configuration', type: 'atomic' },
     });
     starts.forEach((state) =>
       edges.push({

@@ -34,10 +34,16 @@ is used when available or configured by `JAVA`; otherwise an official Temurin
 its pinned SHA-256. Downloads use HTTPS and checksum validation. `TLA2TOOLS`
 selects another jar; record its actual version/digest and validate compatibility.
 `STATELY_TLC_JAVA`/`STATELY_TLC_JAR` are equivalent explicit overrides.
-`STATELY_EVERYSTATE` names an installed
+On Linux and macOS, an installed
 [everystate](https://github.com/mattzcarey/everystate) binary (MIT, tested at
-0.4.1) to run the model checking instead of TLC, on Linux and macOS. Stately
-does not download it. SANY still runs on Java to read the spec. everystate
+0.4.1) runs the model checking instead of TLC. The runner uses
+`STATELY_EVERYSTATE` when it names a binary, otherwise `everystate` on PATH.
+A binary on PATH that the runner cannot prepare falls back to TLC.
+`STATELY_EVERYSTATE=0` forces TLC. Stately does not download it. When the user
+asks to use everystate, locate the binary (a path the user gives, or
+`command -v everystate`) and set `STATELY_EVERYSTATE` to it for that run. If it
+is not installed, tell the user to install it from
+https://github.com/mattzcarey/everystate; do not download it. SANY still runs on Java to read the spec. everystate
 names a parameterized step `Bump(1)`; the runner rewrites it to TLC's `Bump`, so
 views receive the same action names. Variables in printed states can appear in
 a different order than TLC prints them. The result names `everystate` as its
@@ -85,6 +91,17 @@ capped at 40 lines. Unused neighbors are
 neither copied nor gate freshness. The selected view executes once in its original module context;
 observed view-file changes invalidate publication. Imported JS dependencies,
 external effects, and model/application refinement remain explicit assumptions.
+
+To start from an existing spec, `stately-check infer-view SPEC.tla --out NEW_VIEW.mjs [--config FILE] [--state VAR[.FIELD] ...] [--json]`
+writes a view whose `state` returns the spec's control variables: `pc` when
+declared (one region per key), otherwise every variable or record field
+compared with a string literal or with a model value bound in the
+configuration (the `.cfg` beside the spec by default), or the variables passed
+with `--state`. The representative corpus in `plugins/stately/evals/tla-corpus`
+pins the inferred views and resulting graphs; regenerate it with
+`node plugins/stately/evals/tla-corpus/generate.mjs`. Several variables become
+parallel regions. The file is an ordinary view; review and relabel it before
+publishing.
 
 Read [model-authoring.md](model-authoring.md) before authoring the model or
 view. It covers rule rigor, terminal stutters, human labels, parallel-region

@@ -46,6 +46,20 @@ export function tlcActionHeaders(text) {
   return out + text.slice(last);
 }
 
+// STATELY_EVERYSTATE names the binary; `0` forces TLC. Unset, an `everystate`
+// on PATH is used on Linux and macOS. Stately never downloads it.
+export function everystateBinary(env = process.env) {
+  const named = env.STATELY_EVERYSTATE;
+  if (named === '0') return undefined;
+  if (named) return named;
+  if (process.platform === 'win32') return undefined;
+  const found = spawnSync('/bin/sh', ['-c', 'command -v everystate'], {
+    encoding: 'utf8',
+    env,
+  }).stdout?.trim();
+  return found || undefined;
+}
+
 // npm installs a JavaScript launcher that starts the native binary for this
 // platform. Run and hash that binary, which is what checks the model.
 function nativeBinary(binary) {

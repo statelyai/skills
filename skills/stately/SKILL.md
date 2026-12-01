@@ -14,6 +14,7 @@ Common requests and their workflows:
 | "show me the happy path" or "play through this scenario"        | [Present scenarios](#present-scenarios)                           |
 | "check that this protocol follows these invariants"             | [Check invariants](#check-invariants)                             |
 | "/statechart" or "check this TLA+ spec and draw it"             | [Check invariants](#check-invariants)                             |
+| "visualize this TLA+ spec" or a supplied `.tla` to draw         | [Visualize a TLA+ spec](#visualize-a-tla-spec)                    |
 | "find all of the implicit state machines in my app"             | [Find implicit state machines](#find-implicit-state-machines)     |
 | "make these flags explicit" or "turn this into a state machine" | [Make a machine explicit](#make-a-machine-explicit)               |
 | "check my fix" or "does this change fix the bug"                | [Check a fix](#check-a-fix)                                       |
@@ -67,9 +68,10 @@ different model.
 For a described process, author an XState v6 JSON config with named states,
 events, and object transitions. Call `visualize_machine` with
 `{ format: "json", machine: config }`. Return the Stately link and show the
-interactive diagram or PNG when supported. In a terminal or other text-only
-interface, pass `presentation: "unicode"` or `presentation: "ascii"` and
-display the returned diagram in a monospace code block. This creates a
+interactive diagram or PNG when supported. Omit `presentation`: the default
+requests both the PNG and a Unicode text diagram. Pass `presentation: "unicode"`
+or `presentation: "ascii"` only when the user asks for a text diagram, and
+display it in a monospace code block. This creates a
 temporary visualization without saving a hosted model.
 For several charts, including "show me what the state machines look like",
 call `visualize_machines` with up to 20 models in one temporary workspace.
@@ -117,7 +119,9 @@ Read the relevant source, contracts, and tests first. Then:
 For "help me understand this app", onboarding, or keeping app documentation
 current after code changes, follow
 [app-understanding.md](references/app-understanding.md) and use the
-`understand_app` and `maintain_app` prompts when exposed. For proposals, source
+`understand_app` and `maintain_app` prompts when exposed. To show what a new
+user can do, with evidence from code, tests, docs and the running app, follow
+[evidence-angles.md](references/evidence-angles.md). For proposals, source
 freshness, applying an authorized change, and regenerating from the resulting
 code, follow [native-workflow.md](references/native-workflow.md). A graph edit
 is never a code change; implement only after explicit authorization.
@@ -139,6 +143,39 @@ a different step. Use `read_stately_model` for background reads.
 Use the mapping workflow for requests to map application behavior.
 If the host lacks standalone editor options, use one available viewer and
 describe which presentation options its schema supports.
+
+## Visualize a TLA+ spec
+
+For "visualize/draw/show this TLA+ spec" with no request to check rules, draw
+the spec's state graph as a statechart over its control variables:
+
+1. Use the `.cfg` beside the `.tla`. Without one, write a `.cfg` with the
+   spec's `SPECIFICATION` (or `INIT` and `NEXT`) and the smallest constants
+   that still show the behavior, for example two processes. Keep any
+   invariants it already configures; they are checked in the same run.
+2. Infer a view:
+   `sh SKILL_DIR/scripts/stately-check infer-view Spec.tla --out Spec.view.mjs --json`.
+   It picks `pc` for PlusCal (one parallel region per process), else every
+   variable the spec compares with string literals or with model values bound
+   in the `.cfg`, including record fields such as `job.status`. Pass
+   `--state VAR` or `--state VAR.FIELD` to choose yourself; several become
+   parallel regions. When one region's state always follows another's in
+   every checked configuration, the check merges them into one region of
+   combined states and says so under assumptions. A function-valued
+   control must keep the same keys in every state; when its domain changes,
+   the check rejects the view, so pass `--state` with a scalar instead. Edit the
+   generated file to use domain words when the TLA+ names are unclear.
+3. Run `sh SKILL_DIR/scripts/stately-check check Spec.tla --config Spec.cfg --view Spec.view.mjs --out NEW_RUN_DIR --json`.
+   Above 500 distinct TLC states the run draws only counterexample paths for
+   broken rules, or a summary when every rule holds. For the full chart,
+   reduce the constants in the `.cfg` and rerun, and say which bounds you
+   used.
+4. With a signed-in connection, save `NEW_RUN_DIR/graph.json` with
+   `save_stately_check_result` as in [Check invariants](#check-invariants)
+   step 4. Otherwise call `visualize_machine` with
+   `{ format: "xgraph", machine: graph }`. Return the link and the variables
+   the chart states come from. Report configured rule outcomes, if any, as in
+   step 3 of Check invariants.
 
 ## Present scenarios
 
@@ -252,7 +289,9 @@ re-trace it from its cited lines.
    readable `.view.mjs` following
    [model-authoring.md](references/model-authoring.md), and run
    `sh SKILL_DIR/scripts/stately-check check Flow.tla --config Flow.cfg --view Flow.view.mjs --out NEW_RUN_DIR --json`.
-   The first TLA+ run downloads a Java runtime and TLC; see
+   The first TLA+ run downloads a Java runtime and TLC. An `everystate` on PATH
+   replaces TLC; when the user asks for everystate, set `STATELY_EVERYSTATE`
+   to its path for the run, or link the install page if it is missing. See
    [formal-checking.md](references/formal-checking.md) for runtime setup,
    projections, and timeouts.
 

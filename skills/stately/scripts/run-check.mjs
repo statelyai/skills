@@ -23,6 +23,7 @@ import { attachReport, checkReport, projectedView } from './checked-view.mjs';
 import { shareableDiagnostic } from './diagnostics.mjs';
 import { completeHumanReport, parseCheckScope } from './check-scope.mjs';
 import { readConfig } from './engine/frontends/config.ts';
+import { everystateBinary } from './everystate-tlc.mjs';
 import { readChecks } from './engine/frontends/spec.ts';
 import { stateRules } from './engine/ir.ts';
 import {
@@ -184,6 +185,7 @@ async function stoppedResult(request, reason) {
     ...(preserved?.recheck ?? request.recheck),
     resultPath: join(dirname(request.recheck.resultPath), names.result),
   };
+  const usesEverystate = !preserved && Boolean(everystateBinary());
   const result = preserved
     ? {
         ...preserved,
@@ -199,8 +201,8 @@ async function stoppedResult(request, reason) {
         kind: 'summary-only',
         binding: { artifacts: request.artifacts },
         checker: {
-          name: process.env.STATELY_EVERYSTATE ? 'everystate' : 'TLC',
-          version: process.env.STATELY_EVERYSTATE
+          name: usesEverystate ? 'everystate' : 'TLC',
+          version: usesEverystate
             ? 'unavailable'
             : (request.toolchain?.version ?? 'unavailable'),
           command: ['stately-check', 'check', request.recheck.specPath],

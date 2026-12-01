@@ -29,6 +29,7 @@ const usage = `Usage:
   stately-check.mjs record-app-checks GRAPH_JSON CHECKS_JSON NEW_GRAPH_JSON
   stately-check.mjs view RESULT_JSON [--trace ID ...] --out XGRAPH_JSON
   stately-check.mjs export MODEL_JSON RULES_JSON NEW_OUTPUT_DIR [--module NAME] [--format tla|lean]
+  stately-check.mjs infer-view SPEC.tla --out NEW_VIEW.mjs [--config FILE] [--state VAR[.FIELD] ...] [--json] (view for check --view)
 Output paths must not already exist. See references/formal-checking.md.`;
 const usageError = () => Object.assign(Error(usage), { code: 'USAGE' });
 const messages = {
@@ -152,6 +153,47 @@ export async function main(args) {
     });
     await writeJson(outputPath, imported);
     return;
+  }
+  if (command === 'infer-view') {
+    const { values, positionals } = parseArgs({
+      args: paths,
+      allowPositionals: true,
+      options: {
+        out: { type: 'string' },
+        config: { type: 'string' },
+        state: { type: 'string', multiple: true },
+        json: { type: 'boolean' },
+      },
+    });
+    if (positionals.length !== 1 || !positionals[0].endsWith('.tla') || !values.out)
+      throw usageError();
+    const { inferView, readSpecSources } = await import('./infer-view.mjs');
+    const config = await readText(
+      values.config ?? positionals[0].replace(/\.tla$/, '.cfg'),
+    ).catch((error) => {
+      if (values.config || error.code !== 'ENOENT') throw error;
+      return '';
+    });
+    await readText(positionals[0]);
+    const inferred = inferView(readSpecSources(positionals[0]), {
+      config,
+      state: values.state?.flatMap((name) => name.split(',')).filter(Boolean),
+    });
+    await writeFile(values.out, inferred.content, { flag: 'wx' });
+    const summary = {
+      view: values.out,
+      module: inferred.module,
+      variables: inferred.variables,
+      control: inferred.control,
+    };
+    console.log(
+      values.json
+        ? JSON.stringify(summary, null, 2)
+        : `Wrote ${values.out}. Chart states come from: ${inferred.control
+            .map(({ name, kind, field }) => (kind === 'function' ? `${name} (one region per key)` : kind === 'field' ? `${name}.${field}` : name))
+            .join(', ')}.`,
+    );
+    return summary;
   }
   if (command === 'freshness') {
     const [input, ...flags] = paths;

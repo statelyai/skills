@@ -26,6 +26,8 @@ The coding host reads source. Stately stores and displays the resulting estimate
    tools or invent links.
 4. Then map meaningful stateful flows, if any: call `get_stately_flow_guidance`
    and save them with `featuresMode: "merge"`, passing the features they map.
+   For a first-time-user journey backed by tests, docs and the running app,
+   continue with [evidence-angles.md](evidence-angles.md).
 5. Return the project Features URL, scope and gaps. The user reviews the inventory
    and chooses **Review changes → Save review baseline** before future updates.
 
