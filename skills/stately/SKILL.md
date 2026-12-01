@@ -14,6 +14,7 @@ Common requests and their workflows:
 | "show me the happy path" or "play through this scenario"        | [Present scenarios](#present-scenarios)                           |
 | "check that this protocol follows these invariants"             | [Check invariants](#check-invariants)                             |
 | "/statechart" or "check this TLA+ spec and draw it"             | [Check invariants](#check-invariants)                             |
+| "visualize this TLA+ spec" or a supplied `.tla` to draw         | [Visualize a TLA+ spec](#visualize-a-tla-spec)                    |
 | "find all of the implicit state machines in my app"             | [Find implicit state machines](#find-implicit-state-machines)     |
 | "make these flags explicit" or "turn this into a state machine" | [Make a machine explicit](#make-a-machine-explicit)               |
 | "check my fix" or "does this change fix the bug"                | [Check a fix](#check-a-fix)                                       |
@@ -142,6 +143,39 @@ a different step. Use `read_stately_model` for background reads.
 Use the mapping workflow for requests to map application behavior.
 If the host lacks standalone editor options, use one available viewer and
 describe which presentation options its schema supports.
+
+## Visualize a TLA+ spec
+
+For "visualize/draw/show this TLA+ spec" with no request to check rules, draw
+the spec's state graph as a statechart over its control variables:
+
+1. Use the `.cfg` beside the `.tla`. Without one, write a `.cfg` with the
+   spec's `SPECIFICATION` (or `INIT` and `NEXT`) and the smallest constants
+   that still show the behavior, for example two processes. Keep any
+   invariants it already configures; they are checked in the same run.
+2. Infer a view:
+   `sh SKILL_DIR/scripts/stately-check infer-view Spec.tla --out Spec.view.mjs --json`.
+   It picks `pc` for PlusCal (one parallel region per process), else every
+   variable the spec compares with string literals or with model values bound
+   in the `.cfg`, including record fields such as `job.status`. Pass
+   `--state VAR` or `--state VAR.FIELD` to choose yourself; several become
+   parallel regions. When one region's state always follows another's in
+   every checked configuration, the check merges them into one region of
+   combined states and says so under assumptions. A function-valued
+   control must keep the same keys in every state; when its domain changes,
+   the check rejects the view, so pass `--state` with a scalar instead. Edit the
+   generated file to use domain words when the TLA+ names are unclear.
+3. Run `sh SKILL_DIR/scripts/stately-check check Spec.tla --config Spec.cfg --view Spec.view.mjs --out NEW_RUN_DIR --json`.
+   Above 500 distinct TLC states the run draws only counterexample paths for
+   broken rules, or a summary when every rule holds. For the full chart,
+   reduce the constants in the `.cfg` and rerun, and say which bounds you
+   used.
+4. With a signed-in connection, save `NEW_RUN_DIR/graph.json` with
+   `save_stately_check_result` as in [Check invariants](#check-invariants)
+   step 4. Otherwise call `visualize_machine` with
+   `{ format: "xgraph", machine: graph }`. Return the link and the variables
+   the chart states come from. Report configured rule outcomes, if any, as in
+   step 3 of Check invariants.
 
 ## Present scenarios
 

@@ -92,6 +92,17 @@ neither copied nor gate freshness. The selected view executes once in its origin
 observed view-file changes invalidate publication. Imported JS dependencies,
 external effects, and model/application refinement remain explicit assumptions.
 
+To start from an existing spec, `stately-check infer-view SPEC.tla --out NEW_VIEW.mjs [--config FILE] [--state VAR[.FIELD] ...] [--json]`
+writes a view whose `state` returns the spec's control variables: `pc` when
+declared (one region per key), otherwise every variable or record field
+compared with a string literal or with a model value bound in the
+configuration (the `.cfg` beside the spec by default), or the variables passed
+with `--state`. The representative corpus in `plugins/stately/evals/tla-corpus`
+pins the inferred views and resulting graphs; regenerate it with
+`node plugins/stately/evals/tla-corpus/generate.mjs`. Several variables become
+parallel regions. The file is an ordinary view; review and relabel it before
+publishing.
+
 Read [model-authoring.md](model-authoring.md) before authoring the model or
 view. It covers rule rigor, terminal stutters, human labels, parallel-region
 conditions, safe coarsening, and report interpretation. A view may export

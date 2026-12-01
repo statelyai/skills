@@ -4,6 +4,7 @@ import { pathToFileURL } from 'node:url';
 import { inspect } from 'node:util';
 import { check, PINNED_FLAGS } from './engine/run.ts';
 import { checkView } from './engine/frontends/view.ts';
+import { mergeCorrelatedRegions } from './correlated-regions.mjs';
 import { walk, bugs } from './engine/passes/reach.ts';
 import { project } from './engine/pipeline.ts';
 import { report as renderReport } from './engine/backends/report.ts';
@@ -257,9 +258,16 @@ try {
     for (const part of alias.parts) aliasNames.set(part.rule.name, file);
     outputRecords.push({ role: 'output', path: file, sha256: sha256(content) });
   }
+  // View callbacks run only after the raw checkpoint above, so an interrupted
+  // projection keeps the completed checker evidence.
+  const correlated = mergeCorrelatedRegions(
+    view,
+    walked.states.map((state) => state.vars),
+  );
+  checker.assumptions.push(...correlated.notes);
   const projected =
     found.length || !checked.paths
-      ? project(checked.graph, walked, view, found)
+      ? project(checked.graph, walked, correlated.view, found)
       : { chart: undefined, labels: undefined, stories: new Map() };
   const result = normalize(projected);
   let human = renderReport(checked, found, projected.chart, projected.stories);
