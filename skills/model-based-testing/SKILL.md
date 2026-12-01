@@ -77,14 +77,19 @@ Known issues in `2.0.0-beta.3` (check for a fixed release first):
 6. Model an input by its kind in `cases` (`{ username: 'empty' }`,
    `{ username: 'tooLong' }`) and let the SUT supply concrete values, such as
    the path's own user data.
-7. Bound growing context with `stopWhen` or `serializeState`. Do not raise
-   `limit` to fix a `limit` error. For browser runs, key `serializeState` on
-   the state value plus only the context that changes which transitions are
-   enabled. Count paths before attaching a browser: `testPaths` without `sut`
-   returns `results` only, and one `testPaths` call is one test, so set its
-   timeout from the count.
-8. Gate with `assertTestCoverage(coverage, { transitions: 1, stateNodes: 1 })`
-   and set `failures: true`.
+7. Bound growing context with `stopWhen` or `serializeState`. Keep context
+   that changes enabled transitions, observations, or required history. Count
+   paths before attaching a browser. `testPaths` without a SUT returns
+   `coverage` and `results` with zero SUT comparisons. Use the path count to
+   size the browser test timeout.
+8. Gate with
+   `assertTestCoverage(coverage, { transitions: 1, stateNodes: 1, unknown: 'fail' })`.
+   Use `unknown: 'fail'` in coverage-based `propertyTest` stop conditions too,
+   then assert coverage after the run. With older packages, explicitly check
+   that `coverage.transitions.unknown` and `coverage.stateNodes.unknown`
+   are empty. Check required named event cases and require positive
+   `coverage.sutComparisons` when using projections. Use `failures: true`
+   through the main package entry point.
 9. Put Playwright model tests under the existing `testDir` so they use the
    same `webServer` and projects.
 
@@ -104,8 +109,8 @@ templates: [references/parity-ledger.md](references/parity-ledger.md).
    ```
 
 2. `node <skill-dir>/scripts/parity-check.mjs --inventory e2e-inventory.playwright.json --inventory e2e-inventory.vitest.json --init > e2e-parity.json`.
-   Pass the same `--inventory` flags in step 6. Write the model test after
-   this, since it imports the ledger.
+   Keep those original inventories. The ledger records every browser or
+   runner project per case. Write the model test after generating the ledger.
 3. For each test, read the body, hooks, fixtures, and page objects. Record
    its user actions as `events` (setup goes in `input`, reset, or `mocks`),
    each assertion with `afterStep` and its `oracle`, and a `status`:
@@ -118,28 +123,32 @@ templates: [references/parity-ledger.md](references/parity-ledger.md).
    succeed: quote the action as `legacy` and use the oracle that fails when
    the action has no effect. One event can group a fill and its submit when
    no assertion falls between them.
-4. Replay each mapped entry with `testPaths(machine, { fromEvents })`. On
+4. Replay each mapped entry with
+   `testPaths(machine, { fromEvents, strictReplay: true })`. For intentional
+   no-ops, use a scoped `strictReplay.allowUnhandled` predicate. If the
+   installed package lacks strict replay, verify event acceptance explicitly
+   during replay and allow only the documented no-ops. On
    `Path diverged`, fix the model or adapter, not the ledger. The default
    Playwright oracles also fail on console errors and 4xx responses. If the
    legacy tests pass despite existing ones, set `oracles` explicitly (for
    example `{ pageError: true, http: 500, unhandledRejection: true }`) and
    report those errors.
 5. Add generated coverage (`pathGenerator: 'edges'`) with `assertTestCoverage`.
-6. `node <skill-dir>/scripts/parity-check.mjs --inventory <each inventory> --ledger e2e-parity.json`
-   must exit 0. A residual test missing from the inventory fails the check.
-   The check is structural: the replays in step 4 must also pass.
-7. Negative controls: for each assertion, change what the application shows
-   (edit the app, a mock, or fixture data) so the value first differs at the
-   asserted step, and confirm the replay fails there. The replay stops at the
-   first divergence, so a change that breaks an earlier step proves nothing.
-   Changing `projectModel` alone does not prove `read()` observes the value.
-   If no application-side change is possible, mark the test residual. Revert
-   every control.
+6. For each legacy assertion, change observable application output in the app,
+   mock, or fixture. Confirm the replay first diverges at the assertion's
+   step and that the mapped oracle detects the changed value. Mark the test
+   residual when the assertion cannot be tested this way. Revert each fault.
+7. Collect execution evidence for every mapped case and project. Run
+   `node <skill-dir>/scripts/parity-check.mjs --inventory <original inventory> --ledger e2e-parity.json --evidence <run report>`.
+   Repeat `--inventory` and `--evidence` as needed. If any test is residual,
+   also pass a fresh runner listing with `--current-inventory`. Require exit
+   0 before replacing tests. See the [evidence format](references/parity-ledger.md#execution-evidence).
 8. If the project can collect code coverage (Istanbul, or V8 through
    `page.coverage`), run both suites with it. Code only the legacy suite
    executes is a gap.
 9. Run both suites in CI under the legacy suite's browser projects. After a
-   green run, delete mapped tests, keep residual ones, and commit the ledger.
+   green run and parity check, delete mapped tests, keep residual ones, and
+   commit the ledger and original inventories.
    Without CI access, keep the legacy tests and report.
 
 Usually residual: screenshots, accessibility audits, exact request payloads,
