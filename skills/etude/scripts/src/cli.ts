@@ -1,0 +1,251 @@
+import { spawn } from "node:child_process";
+import { copyFileSync, existsSync, openSync, readFileSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { resolve } from "node:path";
+import { parseArgs } from "node:util";
+import { ROOT, Session, loadAdapter, readJson, sessionDir, writeJson } from "./session.ts";
+import { check, createNextRound, digest, importInputs } from "./round.ts";
+import { serve } from "./server.ts";
+import type { RoundNotes, SessionConfig, Variant } from "./types.ts";
+
+const USAGE = `etude: shape a program by rating its outputs
+
+A session is a name (stored in <project>/.etude/<name>) or a path.
+
+  etude init <session> --goal <text> [--examples <file>] [--outputs]
+        [--adapter program] [--artifact <dir>] [--options <json>] [--variants <json>] [--fresh 6] [--streak 8]
+  etude goal <session> <text>                change the goal (kept in history; rounds record theirs)
+  etude add <session> <files...> [--outputs] [--generated] [--holdout-split] [--tag <t>] [--options <json>]
+        examples: a JSON array of inputs, { input, output? } pairs, or { output } references;
+        a non-JSON file is one example. --outputs reads bare entries as example outputs.
+  etude next <session> [--notes notes.json] [--fresh N] [--inputs a,b] [--recheck N] [--variant id=path]... [--force]
+  etude next <session> --holdout N           exam round: N unseen held-out inputs
+  etude serve <session> [--port 4477] [--detach]
+                                             review feed (next free port if taken; prints the URL).
+                                             --detach starts it in the background and returns; reuses a running one
+  etude stop <session>                       stop a detached feed
+  etude wait <session> [--timeout <seconds>] block until the latest round is submitted, then print the digest.
+                                             With --timeout, exit 2 if it isn't submitted by then
+  etude digest <session> [--round N]
+  etude check <session> [--all]              rerun accepted and open items at the current program, without a round
+                                             (--all: every accepted item, also for model-calling programs)
+  etude status <session>
+  etude export <session> [--out goldens.json]  accepted pairs as [{ id, input, output }], for tests or evals
+
+notes.json: { "summary": "what changed this round", "items": { "<inputId>": "response to its feedback" } }
+`;
+
+const [command, ...rest] = process.argv.slice(2);
+const { values, positionals } = parseArgs({
+  args: rest,
+  allowPositionals: true,
+  options: {
+    adapter: { type: "string" },
+    artifact: { type: "string" },
+    goal: { type: "string" },
+    examples: { type: "string" },
+    outputs: { type: "boolean" },
+    recheck: { type: "string" },
+    all: { type: "boolean" },
+    out: { type: "string" },
+    options: { type: "string" },
+    fresh: { type: "string" },
+    streak: { type: "string" },
+    generated: { type: "boolean" },
+    "holdout-split": { type: "boolean" },
+    tag: { type: "string", multiple: true },
+    notes: { type: "string" },
+    inputs: { type: "string" },
+    variant: { type: "string", multiple: true },
+    variants: { type: "string" },
+    holdout: { type: "string" },
+    force: { type: "boolean" },
+    detach: { type: "boolean" },
+    timeout: { type: "string" },
+    port: { type: "string" },
+    round: { type: "string" },
+  },
+});
+
+const dir = positionals[0];
+
+/** The session's feed, if one is running: from .serve.json, checked by asking it. */
+async function runningServer(session: Session): Promise<{ pid: number; port: number; url: string } | undefined> {
+  if (!existsSync(session.path(".serve.json"))) return undefined;
+  const info = readJson<{ pid: number; port: number; url: string }>(session.path(".serve.json"));
+  try {
+    const res = await fetch(`${info.url}/api/stamp`, { signal: AbortSignal.timeout(1000) });
+    return res.ok ? info : undefined;
+  } catch {
+    return undefined;
+  }
+}
+const fail = (msg: string): never => {
+  console.error(msg);
+  process.exit(1);
+};
+
+async function main() {
+  if (!command || command === "help" || command === "--help" || !dir) return console.log(USAGE);
+
+  if (command === "init") {
+    const root = sessionDir(dir!);
+    if (existsSync(resolve(root, "session.json"))) fail(`Session already exists at ${root}`);
+    if (!values.goal) fail("init needs --goal");
+    const adapterName = values.adapter ?? "program";
+    const adapter = await loadAdapter(adapterName);
+    // By default the program lives in the session, versioned by a hash of its files.
+    const artifact = resolve(values.artifact ?? resolve(root, "program"));
+    mkdirSync(artifact, { recursive: true });
+    // A new program starts from a working template that documents ctx.
+    if (!values.artifact && adapterName === "program") copyFileSync(resolve(ROOT, "adapters/program/starter.ts"), resolve(artifact, "run.ts"));
+    const config: SessionConfig = {
+      name: root.split("/").filter((p) => p !== ".etude").at(-1)!,
+      goal: values.goal!,
+      adapter: adapterName,
+      adapterOptions: values.options ? JSON.parse(values.options) : {},
+      artifact,
+      variants: values.variants ? JSON.parse(values.variants) : [{ id: "main", label: "Output" }],
+      freshPerRound: Number(values.fresh ?? 6),
+      streakTarget: Number(values.streak ?? 8),
+      createdAt: new Date().toISOString(),
+    };
+    writeJson(resolve(root, "session.json"), config);
+    mkdirSync(resolve(root, "inputs"), { recursive: true });
+    // Commit the goal, rules, examples, goldens and program. Rounds are scratch.
+    writeFileSync(resolve(root, ".gitignore"), "rounds/\nlog.jsonl\n.check/\nserve.log\n.serve.json\n");
+    writeFileSync(resolve(root, "rules.md"), `# Rules\n\n<!-- One rule per line: - R1: <rule>. (from r<round>: <inputIds>) -->\n`);
+    console.log(`Initialized ${root} (adapter ${adapterName}, program ${artifact})`);
+    if (values.examples) {
+      const ids = importInputs(new Session(root), adapter, [values.examples], { source: "seed", outputs: values.outputs });
+      console.log(`Added ${ids.length} example(s).`);
+    }
+    return;
+  }
+
+  const session = new Session(dir);
+
+  switch (command) {
+    case "add": {
+      const adapter = await loadAdapter(session.config.adapter);
+      const ids = importInputs(session, adapter, positionals.slice(1), {
+        source: values.generated ? "generated" : "seed",
+        split: values["holdout-split"] ? "holdout" : undefined,
+        tags: values.tag,
+        options: values.options ? JSON.parse(values.options) : undefined,
+        outputs: values.outputs,
+      });
+      return console.log(`Added ${ids.length} example(s): ${ids.slice(0, 8).join(", ")}${ids.length > 8 ? ", …" : ""}`);
+    }
+    case "goal": {
+      const goal = positionals.slice(1).join(" ").trim();
+      if (!goal) return console.log(session.config.goal);
+      const config = session.config;
+      config.goals = [...(config.goals ?? []), { goal: config.goal, until: new Date().toISOString(), round: session.latestRound() }];
+      config.goal = goal;
+      writeJson(session.path("session.json"), config);
+      session.log({ event: "goal", goal });
+      return console.log(`Goal: ${goal}`);
+    }
+    case "export": {
+      const pairs = session.goldens().map((g) => {
+        const input = session.input(g.inputId);
+        return { id: g.inputId, title: input.title, input: input.data, output: g.outputFile ? readJson(session.path(g.outputFile)) : undefined };
+      });
+      const out = resolve(values.out ?? session.path("goldens.json"));
+      writeJson(out, pairs);
+      return console.log(`Wrote ${pairs.length} accepted pair(s) to ${out}`);
+    }
+    case "next": {
+      const variants: Variant[] = (values.variant ?? []).map((v) => {
+        const [id, path] = v.split("=");
+        if (!id || !path) fail(`--variant must be id=path, got ${v}`);
+        return { id: id!, artifact: resolve(path!), options: session.config.variants[0]?.options };
+      });
+      const notes = values.notes ? readJson<RoundNotes>(values.notes) : undefined;
+      const round = await createNextRound(session, {
+        fresh: values.fresh ? Number(values.fresh) : undefined,
+        inputs: values.inputs?.split(",").map((s) => s.trim()).filter(Boolean),
+        extraVariants: variants,
+        holdout: values.holdout ? Number(values.holdout) : undefined,
+        notes,
+        allowUnsubmitted: values.force,
+        recheck: values.recheck === "all" ? Infinity : values.recheck ? Number(values.recheck) : undefined,
+      });
+      const count = (k: string) => round.items.filter((i) => i.kind === k).length;
+      const errors = round.items.flatMap((i) => i.candidates.filter((c) => c.error).map((c) => `  ${i.inputId}.${c.id}: ${c.error}`));
+      console.log(`Round ${round.n} @ ${round.version}: ${count("revision")} revised, ${count("regression")} recheck, ${count("fresh")} new, ${count("exam")} holdout${round.unchanged?.length ? ` (${round.unchanged.length} accepted unchanged, hidden)` : ""}`);
+      if (errors.length) console.log(`Errors:\n${errors.join("\n")}`);
+      if (errors.some((e) => /Operation not permitted|EPERM|sandbox/i.test(e)))
+        console.log("The program looks blocked by a sandbox (its model calls need network and their own config). Rerun `etude next` outside the sandbox (with escalated permissions), or ask the person to run it.");
+      if (!round.items.length) console.log("Nothing to review: no open, changed, or unseen inputs. Add inputs (etude add --generated).");
+      return;
+    }
+    case "serve": {
+      const running = await runningServer(session);
+      if (values.detach) {
+        if (running) return console.log(`Reviewing ${session.config.name} at ${running.url} (already running, pid ${running.pid})`);
+        // Start a server that outlives this command (for agents without background jobs).
+        rmSync(session.path(".serve.json"), { force: true });
+        const log = openSync(session.path("serve.log"), "a");
+        const child = spawn(process.execPath, [fileURLToPath(new URL("./cli.ts", import.meta.url)), "serve", session.dir, "--port", values.port ?? "4477"], { detached: true, stdio: ["ignore", log, log] });
+        child.unref();
+        for (let i = 0; i < 100 && !existsSync(session.path(".serve.json")); i++) await new Promise((ok) => setTimeout(ok, 100));
+        const started = await runningServer(session);
+        if (!started) {
+          const log = readFileSync(session.path("serve.log"), "utf8").trim().split("\n").slice(-3).join("\n");
+          fail(/EPERM|EACCES/.test(log)
+            ? `The feed could not open a port: a sandbox blocks it. Rerun this command outside the sandbox (with escalated permissions), or ask the person to run it.\n${log}`
+            : `The feed did not start. See ${session.path("serve.log")}\n${log}`);
+        }
+        return console.log(`Reviewing ${session.config.name} at ${started!.url} (pid ${started!.pid}; stop with: etude stop ${session.config.name})`);
+      }
+      const { port } = await serve(session, Number(values.port ?? 4477));
+      const url = `http://127.0.0.1:${port}`;
+      writeJson(session.path(".serve.json"), { pid: process.pid, port, url });
+      return console.log(`Reviewing ${session.config.name} at ${url}`);
+    }
+    case "stop": {
+      const running = await runningServer(session);
+      if (!running) return console.log("No feed running for this session.");
+      process.kill(running.pid);
+      rmSync(session.path(".serve.json"), { force: true });
+      return console.log(`Stopped the feed at ${running.url}`);
+    }
+    case "wait": {
+      const target = session.latestRound();
+      if (target === undefined) fail("No rounds yet.");
+      // --timeout lets agents with command time limits wait in slices: exit 2 means "not yet".
+      const deadline = values.timeout ? Date.now() + Number(values.timeout) * 1000 : Infinity;
+      while (!session.feedback(target!)) {
+        if (Date.now() > deadline) {
+          console.log(`Round ${target} is not submitted yet. Run \`etude wait ${session.config.name} --timeout ${values.timeout}\` again. If you end your turn instead, tell the person: "Submit the round in the feed, then say next round."`);
+          process.exit(2);
+        }
+        await new Promise((ok) => setTimeout(ok, 1000));
+      }
+      return console.log(digest(session, target));
+    }
+    case "digest":
+      return console.log(digest(session, values.round ? Number(values.round) : undefined));
+    case "check": {
+      const result = await check(session, { all: values.all });
+      console.log(result.goldens || result.deterministic
+        ? `Artifact ${result.version}. Accepted: ${result.goldens}, changed: ${result.changedGoldens.length}${result.deterministic ? "" : " (model output varies run to run: judge each changed one against its accepted output)"}`
+        : `Artifact ${result.version}. Non-deterministic: accepted outputs are rechecked by sample in each round, or all with --all.`);
+      const describe = (delta: Record<string, string>) => (Object.keys(delta).length ? JSON.stringify(delta) : "output changed, metrics equal");
+      for (const g of result.changedGoldens) console.log(`  REGRESSION? ${g.id}: ${g.error ?? describe(g.delta)}  now ${g.render ?? "-"}  accepted ${g.accepted ?? "-"}`);
+      for (const o of result.openItems) console.log(`  open ${o.id}: ${o.error ?? (o.changed ? describe(o.delta) : "UNCHANGED")}  ${o.render ?? ""}`);
+      return;
+    }
+    case "status": {
+      const stats = session.stats();
+      console.log(JSON.stringify({ goal: session.config.goal, artifact: session.config.artifact, ...stats }, null, 2));
+      return;
+    }
+    default:
+      fail(USAGE);
+  }
+}
+
+main().catch((error) => fail(`etude ${command}: ${(error as Error).message}`));
