@@ -130,7 +130,7 @@ function renderDrawer() {
     h("p", { class: "md" }, `First try good: ${seen.n ? `${Math.round((100 * seen.acc) / seen.n)}%` : "–"} · kept: ${s.inputs.golden}`),
     chart(),
     h("h2", {}, "Keys"),
-    h("div", { class: "keys" }, ...[["j k", "next / previous"], ["a", "good"], ["r", "needs work"], ["s", "skip"], ["c", "compare"], ["← →", "collapse / expand"], ["n", "note"], ["m", "use / review a page"], ["?", "this panel"], ["⌘↵", "submit"], ["select text, click a drawing or page", "comment"], ["⌘ + wheel", "zoom a drawing"]].map(([k, v]) => h("span", {}, h("kbd", {}, k), " ", v))),
+    h("div", { class: "keys" }, ...[["j k", "next / previous"], ["a", "good"], ["r", "needs work"], ["s", "skip"], ["c", "compare"], ["← →", "collapse / expand"], ["f", "full screen"], ["n", "note"], ["m", "use / review a page"], ["?", "this panel"], ["⌘↵", "submit"], ["select text, click a drawing or page", "comment"], ["⌘ + wheel", "zoom a drawing"]].map(([k, v]) => h("span", {}, h("kbd", {}, k), " ", v))),
   );
 }
 function toggleDrawer(open = $("#drawer").hidden) {
@@ -357,8 +357,22 @@ async function fillPane(it, p, body, grid) {
   svg.dataset.fit = svg.getAttribute("viewBox");
   const vb = svg.getAttribute("viewBox").split(/\s+/).map(Number);
   if (vb[2] / vb[3] > 2.2) grid.classList.add("stack");
+  // The box takes the drawing's shape, so a tall drawing gets a tall box (capped by CSS).
+  canvas.style.setProperty("--ar", String(vb[2] / vb[3]));
   if (state.viewBoxes.has(it.inputId)) svg.setAttribute("viewBox", state.viewBoxes.get(it.inputId));
-  body.append(canvas);
+  const zoom = (k) => {
+    const [x, y, w, hh] = svg.getAttribute("viewBox").split(/\s+/).map(Number);
+    setViewBox(it, `${x + (w - w * k) / 2} ${y + (hh - hh * k) / 2} ${w * k} ${hh * k}`);
+  };
+  body.append(
+    h("div", { class: "draw-tools" },
+      h("button", { class: "icon", title: "Zoom out (⌘ + wheel)", "aria-label": "Zoom out", onclick: () => zoom(1.25) }, "−"),
+      h("button", { class: "icon", title: "Zoom in (⌘ + wheel)", "aria-label": "Zoom in", onclick: () => zoom(0.8) }, "+"),
+      h("button", { title: "Fit the drawing (double-click)", onclick: () => setViewBox(it, svg.dataset.fit) }, "Fit"),
+      h("button", { title: "Fill the window (f, Esc to leave)", onclick: (e) => toggleFull(e.target.closest("figure")) }, "Full screen"),
+    ),
+    canvas,
+  );
   drawPins(it, svg, p.key);
   attachPanZoom(it, canvas, svg, p.key);
 }
@@ -879,6 +893,10 @@ document.addEventListener("keydown", (e) => {
       return frame && frame.closest(".live").querySelector(`[data-mode="${modeOf(frame) === "review" ? "use" : "review"}"]`).click();
     }
     case "?": return toggleDrawer();
+    case "f": {
+      if (document.querySelector("figure.full")) return toggleFull(null);
+      return toggleFull(document.querySelector(`.card[data-id="${CSS.escape(id)}"] figure.out`));
+    }
     case "ArrowLeft": return toggleCollapsed(id, true);
     case "ArrowRight": return toggleCollapsed(id, false);
     case "Escape": return pending ? closePop() : !$("#drawer").hidden ? toggleDrawer(false) : toggleFull(null);

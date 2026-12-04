@@ -235,8 +235,11 @@ kbd { font: 11px var(--mono); border: 1px solid var(--border-strong); border-rad
 .text ins { color: var(--success); text-decoration: none; background: var(--success-subtle); }
 .html-frame { width: 100%; height: 420px; border: 1px solid var(--border); border-radius: 8px; background: #fff; }
 
-.canvas { height: 460px; position: relative; overflow: hidden; cursor: crosshair; border: 1px solid var(--border); border-radius: 8px; }
-.outputs.stack .canvas { height: 300px; }
+.canvas { aspect-ratio: var(--ar, 1.6); min-height: 240px; max-height: 85vh; width: 100%; position: relative; overflow: hidden; cursor: crosshair; border: 1px solid var(--border); border-radius: 8px; }
+.draw-tools { display: flex; gap: 2px; justify-content: flex-end; margin-bottom: 4px; }
+.draw-tools button { height: 24px; color: var(--fg-muted); }
+.draw-tools button.icon { width: 24px; }
+figure.full .canvas { flex: 1; aspect-ratio: auto; max-height: none; min-height: 0; }
 .canvas.panning { cursor: grabbing; }
 .canvas svg { width: 100%; height: 100%; display: block; }
 .canvas [data-hc-id]:hover > rect, .canvas [data-hc-id]:hover > .hc-edge { stroke: var(--primary); }
