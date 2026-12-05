@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>etude</title>
+    <link rel="stylesheet" href="/app.css" />
+    <script>
+      document.documentElement.dataset.theme = localStorage.getItem("etude:theme") ?? (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+    </script>
+  </head>
+  <body>
+    <header class="bar">
+      <strong id="session-name" class="name">etude</strong>
+      <nav class="round-nav" aria-label="Rounds">
+        <button id="round-prev" class="icon" title="Previous round" aria-label="Previous round">‹</button>
+        <span id="round-label">Round –</span>
+        <button id="round-next" class="icon" title="Next round" aria-label="Next round">›</button>
+      </nav>
+      <div class="stats" id="stats"></div>
+      <span class="spacer"></span>
+      <span id="submit-hint" class="submit-hint" hidden>Tell your agent “next round”</span>
+      <button id="submit" class="primary" title="Submit round (⌘↵)">Submit</button>
+      <button id="layout" class="view" aria-pressed="false" title="Show the input beside the output (v)">Side by side</button>
+      <button id="drawer-open" title="Goal, rules, history, and keys (?)">Rules</button>
+      <button id="theme" class="icon" title="Switch theme" aria-label="Switch theme"></button>
+    </header>
+
+    <aside id="drawer" class="drawer" hidden aria-label="Session">
+      <div class="drawer-head"><strong>Session</strong><button id="drawer-close" class="icon" aria-label="Close session panel">×</button></div>
+      <div id="drawer-body"></div>
+    </aside>
+
+    <main id="feed" class="feed"></main>
+
+    <div id="pop" class="pop" hidden>
+      <div class="pop-target" id="pop-target"></div>
+      <div class="seg" role="group" aria-label="Kind of comment">
+        <button data-tone="fix" aria-pressed="true" title="Something to change">Fix</button>
+        <button data-tone="like" aria-pressed="false" title="Something to keep">Keep</button>
+      </div>
+      <textarea id="pop-note" rows="3" placeholder="What's wrong here?"></textarea>
+      <div class="row">
+        <button id="pop-cancel" class="outline">Cancel</button>
+        <button id="pop-save" class="primary">Comment</button>
+      </div>
+    </div>
+
+    <div id="toast" class="toast" role="alertdialog" aria-live="polite" hidden></div>
+
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>
