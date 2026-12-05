@@ -130,7 +130,7 @@ function renderDrawer() {
     h("p", { class: "md" }, `First try good: ${seen.n ? `${Math.round((100 * seen.acc) / seen.n)}%` : "–"} · kept: ${s.inputs.golden}`),
     chart(),
     h("h2", {}, "Keys"),
-    h("div", { class: "keys" }, ...[["j k", "next / previous"], ["a", "good"], ["r", "needs work"], ["s", "skip"], ["c", "compare"], ["← →", "collapse / expand"], ["f", "full screen"], ["n", "note"], ["m", "use / review a page"], ["?", "this panel"], ["⌘↵", "submit"], ["select text, click a drawing or page", "comment"], ["⌘ + wheel", "zoom a drawing"]].map(([k, v]) => h("span", {}, h("kbd", {}, k), " ", v))),
+    h("div", { class: "keys" }, ...[["j k", "next / previous"], ["a", "good"], ["r", "needs work"], ["s", "skip"], ["c", "compare"], ["← →", "collapse / expand"], ["f", "full screen"], ["v", "input beside output"], ["n", "note"], ["m", "use / review a page"], ["?", "this panel"], ["⌘↵", "submit"], ["select text, click a drawing or page", "comment"], ["⌘ + wheel", "zoom a drawing"]].map(([k, v]) => h("span", {}, h("kbd", {}, k), " ", v))),
   );
 }
 function toggleDrawer(open = $("#drawer").hidden) {
@@ -949,6 +949,7 @@ document.addEventListener("keydown", (e) => {
       return frame && frame.closest(".live").querySelector(`[data-mode="${modeOf(frame) === "review" ? "use" : "review"}"]`).click();
     }
     case "?": return toggleDrawer();
+    case "v": return setSide(!document.body.classList.contains("side"));
     case "f": {
       if (document.querySelector("figure.full")) return toggleFull(null);
       return toggleFull(document.querySelector(`.card[data-id="${CSS.escape(id)}"] figure.out`));
@@ -1004,6 +1005,15 @@ async function poll() {
 
 $("#submit").onclick = submit;
 $("#drawer-open").onclick = () => toggleDrawer();
+// Layout: input above the outputs, or beside them. Remembered per browser.
+function setSide(on) {
+  document.body.classList.toggle("side", on);
+  localStorage.setItem("etude:layout", on ? "side" : "stacked");
+  $("#layout").setAttribute("aria-pressed", String(on));
+}
+setSide(localStorage.getItem("etude:layout") === "side");
+$("#layout").onclick = () => setSide(!document.body.classList.contains("side"));
+
 function setTheme(theme) {
   document.documentElement.dataset.theme = theme;
   localStorage.setItem("etude:theme", theme);

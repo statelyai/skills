@@ -168,6 +168,18 @@ kbd { font: 11px var(--mono); border: 1px solid var(--border-strong); border-rad
 .card { padding: 20px 0; border-bottom: 1px solid var(--border); display: flex; flex-direction: column; gap: 8px; scroll-margin-top: calc(var(--bar-h) + 8px); }
 .card.skip { opacity: 0.6; }
 .card.collapsed { padding: 8px 0; }
+
+/* Side by side: the input on the left, the outputs on the right; the rest spans both. */
+@media (min-width: 900px) {
+  body.side .feed { max-width: 1600px; }
+  body.side .card:has(> .input):not(.collapsed) { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); column-gap: 24px; row-gap: 8px; align-items: start; }
+  body.side .card:has(> .input) > * { grid-column: 1 / -1; }
+  body.side .card:has(> .input) > .input { grid-column: 1; position: sticky; top: calc(var(--bar-h) + 8px); }
+  body.side .card:has(> .input) > .outputs { grid-column: 2; }
+  body.side .card > .input pre.code { max-height: calc(100vh - var(--bar-h) - 80px); }
+}
+.bar button.view[aria-pressed="true"] { background: var(--raised); color: var(--fg); }
+@media (max-width: 899px) { #layout { display: none; } }
 .card.collapsed > :not(.card-head) { display: none; }
 .card-head { cursor: pointer; }
 .card-head .chev { width: 20px; height: 20px; font-size: 11px; margin-left: -4px; transition: transform 100ms ease-out; }
