@@ -269,23 +269,29 @@ function priorCallout(it) {
 function inputBlock(data, media = []) {
   if (data === undefined) return null;
   const images = media.map((m) => h("figure", { class: "input-media" }, h("img", { src: m.url, alt: m.key || "input", loading: "lazy" }), m.key ? h("figcaption", {}, m.key) : null));
-  const json = JSON.stringify(data);
-  const flat = typeof data === "string" ? data : json;
-  // Short inputs read in one line; longer ones collapse to a one-line preview.
+  const flat = typeof data === "string" ? data : JSON.stringify(data);
+  // Short inputs read in one line.
   if (!images.length && flat.length <= 140 && !flat.includes("\n")) return h("div", { class: "input one" }, h("span", { class: "label" }, "Input"), flat);
-  const small = typeof data === "string" ? data.length < 800 : json.length < 600;
+  // Objects show field by field: short values in one line, long text and code as blocks.
+  // A `lang` or `language` field names the language of the code fields.
   const body = h("div", { class: "body" });
-  if (typeof data === "string") body.append(h("pre", {}, data));
-  else if (data && typeof data === "object" && !Array.isArray(data) && small) {
-    const dl = h("dl");
+  const isCodeLike = (v) => typeof v === "string" && (v.includes("\n") || v.length > 140);
+  if (typeof data === "string") body.append(codeBlock(data, ""));
+  else if (data && typeof data === "object" && !Array.isArray(data)) {
+    const lang = String(data.lang ?? data.language ?? "");
+    const short = h("dl");
+    const long = [];
     for (const [k, v] of Object.entries(data)) {
-      dl.append(h("dt", {}, k));
-      dl.append(h("dd", {}, Array.isArray(v) ? h("ul", {}, ...v.map((x) => h("li", {}, typeof x === "string" ? x : JSON.stringify(x)))) : typeof v === "string" ? v : JSON.stringify(v)));
+      if (media.some((m) => m.key === k)) continue;
+      if (isCodeLike(v)) long.push(h("div", { class: "field" }, h("span", { class: "label" }, k), codeBlock(v, lang)));
+      else if (v && typeof v === "object") long.push(h("div", { class: "field" }, h("span", { class: "label" }, k), codeBlock(JSON.stringify(v, null, 2), "json")));
+      else short.append(h("dt", {}, k), h("dd", {}, String(v)));
     }
-    body.append(dl);
-  } else body.append(h("pre", {}, json.length > 4000 ? `${json.slice(0, 4000)}…` : JSON.stringify(data, null, 2)));
+    if (short.children.length) body.append(short);
+    body.append(...long);
+  } else body.append(codeBlock(JSON.stringify(data, null, 2), "json"));
   if (images.length) body.prepend(h("div", { class: "input-media-row" }, ...images));
-  return h("details", { class: "input", open: images.length > 0 }, h("summary", {}, h("span", { class: "label" }, "Input"), h("span", { class: "preview" }, flat.slice(0, 160))), body);
+  return h("details", { class: "input", open: true }, h("summary", {}, h("span", { class: "label" }, "Input"), h("span", { class: "preview" }, flat.slice(0, 160))), body);
 }
 
 function metricsCaption(metrics, compareTo) {
@@ -386,15 +392,57 @@ const looksMarkdown = (text) => !/^\s*[[{]/.test(text) && /(^|\n)(#{1,6} |\s*([-
  * Markdown styles as [start, end, class] ranges over the raw text. The symbols stay in the
  * text (styled faint), so selection offsets for comments still index the raw text.
  */
+// ---------- code: a small highlighter, no dependencies ----------
+
+const KEYWORDS = new Set(("abstract as async await break case catch class const continue def default defer del delete do elif else enum "
+  + "except export extends false finally fn for from func function go if impl implements import in instanceof interface is lambda let "
+  + "match mod mut new nil none None null of package pass private protected pub public raise readonly return satisfies select self "
+  + "static struct super switch this throw true True False try type typeof undefined use var void when where while with yield").split(" "));
+const HASH_COMMENTS = new Set(["py", "python", "rb", "ruby", "sh", "bash", "zsh", "yaml", "yml", "toml", "r", "elixir", "ex"]);
+
+/** Token ranges ({start, end, cls}) for code, offset by `at`. Comments, strings, numbers, keywords, types. */
+function codeRanges(code, lang = "", at = 0) {
+  const hash = HASH_COMMENTS.has(lang.toLowerCase());
+  const re = new RegExp([
+    hash ? String.raw`#[^\n]*` : String.raw`\/\/[^\n]*|\/\*[\s\S]*?\*\/`,
+    String.raw`"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|\x60(?:\\.|[^\x60\\])*\x60`,
+    String.raw`\b\d[\d_]*(?:\.\d+)?\b`,
+    String.raw`[A-Za-z_$][\w$]*`,
+  ].map((s) => `(${s})`).join("|"), "g");
+  const out = [];
+  for (const m of code.matchAll(re)) {
+    const [tok, comment, str, num, word] = m;
+    const cls = comment ? "tok-comment" : str ? "tok-string" : num ? "tok-number"
+      : KEYWORDS.has(word) ? "tok-keyword" : /^[A-Z][a-z]/.test(word) ? "tok-type" : code[m.index + tok.length] === "(" ? "tok-fn" : null;
+    if (cls) out.push({ start: at + m.index, end: at + m.index + tok.length, cls });
+  }
+  return out;
+}
+
+/** Highlighted code as a <pre>. */
+function codeBlock(code, lang) {
+  const pre = h("pre", { class: "code" });
+  let pos = 0;
+  for (const r of codeRanges(code, lang)) {
+    if (r.start > pos) pre.append(code.slice(pos, r.start));
+    pre.append(h("span", { class: r.cls }, code.slice(r.start, r.end)));
+    pos = r.end;
+  }
+  pre.append(code.slice(pos));
+  return pre;
+}
+
 function markdownRanges(text) {
   const out = [];
   const add = (start, end, cls) => end > start && out.push({ start, end, cls });
   let pos = 0;
-  let fence = false;
+  let fence = null; // { lang, start } while inside a fenced block
   for (const line of text.split("\n")) {
     const end = pos + line.length;
-    if (/^\s*```/.test(line)) {
-      fence = !fence;
+    const open = /^\s*```\s*([\w+-]*)/.exec(line);
+    if (open) {
+      if (fence) out.push(...codeRanges(text.slice(fence.start, pos), fence.lang, fence.start)), (fence = null);
+      else fence = { lang: open[1], start: end + 1 };
       add(pos, end, "md-sym");
     } else if (fence) add(pos, end, "md-pre");
     else {
@@ -424,13 +472,21 @@ function markdownRanges(text) {
     }
     pos = end + 1;
   }
+  if (fence) out.push(...codeRanges(text.slice(fence.start), fence.lang, fence.start));
   return out;
 }
 
+/** JSON text is shown as code. */
+const looksJson = (text) => {
+  if (!/^\s*[[{]/.test(text)) return false;
+  try { JSON.parse(text); return true; } catch { return false; }
+};
+
 function textView(it, text, paneKey, commentable) {
-  const div = h("div", { class: "text" });
+  const json = looksJson(text);
+  const div = h("div", { class: `text ${json ? "is-code" : ""}` });
   const pins = (state.draft.items[it.inputId]?.pins ?? []).map((p, i) => ({ ...p, n: i + 1 })).filter((p) => p.start !== undefined && (p.candidateId ?? it.candidates[0].id) === paneKey);
-  const styles = looksMarkdown(text) ? markdownRanges(text) : [];
+  const styles = json ? codeRanges(text, "json") : looksMarkdown(text) ? markdownRanges(text) : [];
   // Split the text at comment and style boundaries. Each segment takes every style
   // covering it and the first comment covering it.
   const cuts = [...new Set([0, text.length, ...pins.flatMap((p) => [p.start, p.end]), ...styles.flatMap((r) => [r.start, r.end])])].filter((x) => x >= 0 && x <= text.length).sort((a, b) => a - b);
