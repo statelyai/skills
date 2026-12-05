@@ -53,7 +53,7 @@ Ask at most one question, and only when neither the goal nor the examples tell y
 
 ## Setup
 
-1. `etude init <name> --goal "<goal>" [--examples <file>]`. Pass `--fresh N` for the number of new inputs per round: 4 to 6 for quick outputs, 1 or 2 for outputs that take minutes to review (apps).
+1. `etude init <name> --goal "<goal>" [--examples <file>]`. Pass `--round-size N` for how many items the person reviews per round (default 6): 6 to 8 for quick outputs, 2 or 3 for outputs that take minutes to review (apps).
 2. Adapt `program/run.ts` (and any prompt files it reads) to the goal. Keep it short and readable.
 3. Inputs. If the person gave fewer than about 8, write more with variety (easy, typical, awkward) and `etude add <session> inputs.json --generated`. If there are many, hold some out: `etude add <session> holdout.json --holdout-split`.
 4. Seed `rules.md` from what is known (the goal, their examples, memory files). One rule per line: `- R<n>: <rule>. (from <source>)`.
@@ -81,6 +81,7 @@ Ask at most one question, and only when neither the goal nor the examples tell y
    etude next <session> --notes notes.json
    ```
    After a goal change or a big rewrite, add `--recheck all` so every accepted output is rerun.
+   Let etude fill the round to its size. Rejected inputs come back first, oldest first, but always leave room for new inputs (at least 2 when the size is 4 or more), because new inputs are what show the program generalizes. New inputs fill the rest, and fixes that don't fit wait for the next round. Rechecks are extra and don't count. Don't hand-pick items with `--inputs`; use it only when the person asks to see specific inputs (new inputs still fill the round). `--size N` changes one round's size. Pass `--fresh 0` only for the Ablate confirmation round or when the person asks for fixes only. If `etude next` says it is out of new inputs, write more with variety (`etude add <session> inputs.json --generated`) before the next round. Keep at least two rounds' worth unseen.
 8. Tell the person in one or two lines: round number, counts, what to look at. Go to step 1.
 
 If the person speaks in chat mid-round (a goal change, new examples), apply it now; it takes effect in the next round. Don't create a round while one is unsubmitted unless they ask (`--force`).
@@ -121,4 +122,4 @@ Shrink everything the session changed down to the smallest set that still produc
 - Never show a round that fails `etude check` without saying why in the notes.
 - Metrics are hints. Ratings and comments decide.
 - When the program wraps production code, keep its settings identical to production.
-- If the program calls a paid API (its own provider keys, not `ctx.llm`), estimate the cost of a round and ask before round 1. Keep `--fresh` small.
+- If the program calls a paid API (its own provider keys, not `ctx.llm`), estimate the cost of a round and ask before round 1. Keep `--round-size` small.

@@ -17,7 +17,10 @@ export interface SessionConfig {
    * alternatives shown side by side.
    */
   variants: Variant[];
-  freshPerRound: number;
+  /** Items per round, not counting rechecks: fixes first, then new inputs fill the rest. */
+  roundSize?: number;
+  /** Sessions made before roundSize: new inputs per round. Read only to derive a round size. */
+  freshPerRound?: number;
   /** Consecutive first-sight accepts needed to call the rules "good enough". */
   streakTarget: number;
   /** Non-deterministic adapters: how many goldens to recheck per round. */
@@ -95,6 +98,10 @@ export interface Round {
   items: RoundItem[];
   /** Accepted outputs rerun this round whose output came out identical. Not shown. */
   unchanged?: string[];
+  /** How many fewer new inputs the round got than it asked for, because the unseen pool ran out. */
+  shortOfFresh?: number;
+  /** Rejected inputs left for a later round because the round was full. */
+  waitingFixes?: number;
 }
 
 /**

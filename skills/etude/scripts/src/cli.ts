@@ -13,12 +13,14 @@ const USAGE = `etude: shape a program by rating its outputs
 A session is a name (stored in <project>/.etude/<name>) or a path.
 
   etude init <session> --goal <text> [--examples <file>] [--outputs]
-        [--adapter program] [--artifact <dir>] [--options <json>] [--variants <json>] [--fresh 6] [--streak 8]
+        [--adapter program] [--artifact <dir>] [--options <json>] [--variants <json>] [--round-size 6] [--streak 8]
   etude goal <session> <text>                change the goal (kept in history; rounds record theirs)
   etude add <session> <files...> [--outputs] [--generated] [--holdout-split] [--tag <t>] [--options <json>]
         examples: a JSON array of inputs, { input, output? } pairs, or { output } references;
         a non-JSON file is one example. --outputs reads bare entries as example outputs.
-  etude next <session> [--notes notes.json] [--fresh N] [--inputs a,b] [--recheck N] [--variant id=path]... [--force]
+  etude next <session> [--notes notes.json] [--size N] [--fresh N] [--inputs a,b] [--recheck N] [--variant id=path]... [--force]
+                                             fixes first, then new inputs fill the round (at least 2 when size >= 4);
+                                             --fresh N: exactly N new; --inputs: revise only these, new still fill the rest
   etude next <session> --holdout N           exam round: N unseen held-out inputs
   etude serve <session> [--port 4477] [--detach]
                                              review feed (next free port if taken; prints the URL).
@@ -50,6 +52,8 @@ const { values, positionals } = parseArgs({
     out: { type: "string" },
     options: { type: "string" },
     fresh: { type: "string" },
+    size: { type: "string" },
+    "round-size": { type: "string" },
     streak: { type: "string" },
     generated: { type: "boolean" },
     "holdout-split": { type: "boolean" },
@@ -106,7 +110,8 @@ async function main() {
       adapterOptions: values.options ? JSON.parse(values.options) : {},
       artifact,
       variants: values.variants ? JSON.parse(values.variants) : [{ id: "main", label: "Output" }],
-      freshPerRound: Number(values.fresh ?? 6),
+      // --fresh at init is from before round sizes; keep it so the size derives from it.
+      ...(values.fresh && !values["round-size"] ? { freshPerRound: Number(values.fresh) } : { roundSize: Number(values["round-size"] ?? 6) }),
       streakTarget: Number(values.streak ?? 8),
       createdAt: new Date().toISOString(),
     };
@@ -165,6 +170,7 @@ async function main() {
       const notes = values.notes ? readJson<RoundNotes>(values.notes) : undefined;
       const round = await createNextRound(session, {
         fresh: values.fresh ? Number(values.fresh) : undefined,
+        size: values.size ? Number(values.size) : undefined,
         inputs: values.inputs?.split(",").map((s) => s.trim()).filter(Boolean),
         extraVariants: variants,
         holdout: values.holdout ? Number(values.holdout) : undefined,
@@ -174,10 +180,12 @@ async function main() {
       });
       const count = (k: string) => round.items.filter((i) => i.kind === k).length;
       const errors = round.items.flatMap((i) => i.candidates.filter((c) => c.error).map((c) => `  ${i.inputId}.${c.id}: ${c.error}`));
-      console.log(`Round ${round.n} @ ${round.version}: ${count("revision")} revised, ${count("regression")} recheck, ${count("fresh")} new, ${count("exam")} holdout${round.unchanged?.length ? ` (${round.unchanged.length} accepted unchanged, hidden)` : ""}`);
+      console.log(`Round ${round.n} @ ${round.version}: ${count("revision")} revised, ${count("regression")} recheck, ${count("fresh")} new, ${count("exam")} holdout${round.unchanged?.length ? ` (${round.unchanged.length} accepted unchanged, hidden)` : ""}${round.waitingFixes ? `. ${round.waitingFixes} more to revise next round` : ""}`);
       if (errors.length) console.log(`Errors:\n${errors.join("\n")}`);
       if (errors.some((e) => /Operation not permitted|EPERM|sandbox/i.test(e)))
         console.log("The program looks blocked by a sandbox (its model calls need network and their own config). Rerun `etude next` outside the sandbox (with escalated permissions), or ask the person to run it.");
+      if (round.shortOfFresh)
+        console.log(`Out of new inputs: this round has ${round.shortOfFresh} fewer than asked for. Write more inputs (etude add ${session.config.name} <file> --generated) and they join the next round.`);
       if (!round.items.length) console.log("Nothing to review: no open, changed, or unseen inputs. Add inputs (etude add --generated).");
       return;
     }

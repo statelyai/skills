@@ -189,7 +189,7 @@ function intro() {
     goalChanged ? h("div", { class: "callout prior" }, h("b", {}, "Goal changed since this round: "), d.config.goal) : null,
     summary,
     h("p", { class: "meta" },
-      [...counts.map(([k, n]) => `${n} ${k.toLowerCase()}`), d.round?.unchanged?.length ? `${d.round.unchanged.length} accepted unchanged, hidden` : ""].filter(Boolean).join(" · "),
+      [...counts.map(([k, n]) => `${n} ${k.toLowerCase()}`), d.round?.unchanged?.length ? `${d.round.unchanged.length} accepted unchanged, hidden` : "", d.round?.waitingFixes ? `${d.round.waitingFixes} more to revise next round` : ""].filter(Boolean).join(" · "),
       added ? h("button", { class: "link", onclick: () => toggleDrawer(true) }, `+${added} rules`) : null,
     ),
   );

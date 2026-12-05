@@ -4,6 +4,7 @@ import { gunzipSync } from "node:zlib";
 import { Session, artifactVersion, loadAdapter, pad, readJson, snapshotProgram, stableHash, writeJson } from "./session.ts";
 import type {
   Adapter,
+  SessionConfig,
   AppView,
   Baseline,
   Candidate,
@@ -95,6 +96,9 @@ function lastShown(session: Session, inputId: string) {
 export const primary = (item: RoundItem) => item.candidates[0];
 
 export interface NextOptions {
+  /** Items this round (rechecks not counted). Default: config.roundSize. */
+  size?: number;
+  /** Exact number of new inputs this round; fixes fill the rest of the size. 0: fixes only. */
   fresh?: number;
   holdout?: number;
   inputs?: string[];
@@ -104,6 +108,11 @@ export interface NextOptions {
   allowUnsubmitted?: boolean;
   /** Accepted outputs to rerun this round (LLM programs). Default: config.regressionSample ?? 2. */
   recheck?: number;
+}
+
+/** Items per round. Sessions from before roundSize derive it from their new-inputs count. */
+export function roundSize(config: SessionConfig, override?: number): number {
+  return override ?? config.roundSize ?? Math.min(8, Math.max(3, (config.freshPerRound ?? 4) + 2));
 }
 
 export async function createNextRound(session: Session, opts: NextOptions = {}): Promise<Round> {
@@ -116,6 +125,8 @@ export async function createNextRound(session: Session, opts: NextOptions = {}):
   const statuses = session.statuses();
   const allInputs = new Map(session.inputs().map((i) => [i.id, i]));
   const plan = new Map<string, ItemKind>();
+  let shortOfFresh = 0;
+  let waitingFixes = 0;
   // Unseen inputs: generated stress inputs first, then a stable shuffle that
   // round-robins across the first tag (e.g. corpus family) for variety.
   const unseen = (split: "train" | "holdout") => {
@@ -135,16 +146,32 @@ export async function createNextRound(session: Session, opts: NextOptions = {}):
     return [...generated, ...mixed].map((i) => i.id);
   };
 
-  if (opts.inputs?.length) {
-    for (const id of opts.inputs) {
-      if (!allInputs.has(id)) throw new Error(`Unknown input: ${id}`);
-      plan.set(id, statuses.get(id) === "unseen" ? "fresh" : "revision");
-    }
-  } else if (opts.holdout) {
+  if (opts.holdout && !opts.inputs?.length) {
     for (const id of unseen("holdout").slice(0, opts.holdout)) plan.set(id, "exam");
   } else {
-    for (const [id, status] of statuses) if (status === "open") plan.set(id, "revision");
-    for (const id of unseen("train").slice(0, opts.fresh ?? config.freshPerRound)) plan.set(id, "fresh");
+    // A round has a size. Fixes (revisions of rejected inputs, oldest first) go first but leave
+    // room for new inputs, which measure whether the program generalizes. New inputs fill the
+    // rest; if they run out, waiting fixes take the empty slots.
+    const size = roundSize(config, opts.size);
+    const minFresh = Math.min(2, Math.ceil(size / 3));
+    let fixes: string[];
+    if (opts.inputs?.length) {
+      for (const id of opts.inputs) if (!allInputs.has(id)) throw new Error(`Unknown input: ${id}`);
+      fixes = opts.inputs.filter((id) => statuses.get(id) !== "unseen");
+      for (const id of opts.inputs) if (statuses.get(id) === "unseen") plan.set(id, "fresh");
+    } else {
+      fixes = [...statuses].filter(([, s]) => s === "open").map(([id]) => id)
+        .sort((a, b) => (lastShown(session, a)?.n ?? 0) - (lastShown(session, b)?.n ?? 0));
+    }
+    const named = Boolean(opts.inputs?.length);
+    const fixSlots = named ? fixes.length : Math.max(0, size - (opts.fresh ?? minFresh));
+    for (const id of fixes.slice(0, fixSlots)) plan.set(id, "revision");
+    const wanted = opts.fresh ?? Math.max(minFresh, size - plan.size);
+    const added = unseen("train").filter((id) => !plan.has(id)).slice(0, wanted);
+    for (const id of added) plan.set(id, "fresh");
+    if (added.length < wanted) shortOfFresh = wanted - added.length;
+    if (!named && opts.fresh === undefined) for (const id of fixes.slice(fixSlots)) if (plan.size < size) plan.set(id, "revision");
+    waitingFixes = fixes.filter((id) => !plan.has(id)).length;
   }
 
   const n = (latest ?? 0) + 1;
@@ -204,6 +231,8 @@ export async function createNextRound(session: Session, opts: NextOptions = {}):
     variants,
     items,
     ...(unchanged.length ? { unchanged } : {}),
+    ...(shortOfFresh ? { shortOfFresh } : {}),
+    ...(waitingFixes ? { waitingFixes } : {}),
   };
   writeJson(join(roundDir, "round.json"), round);
   snapshotProgram(variants[0]!.artifact ?? config.artifact, join(roundDir, "program"));
