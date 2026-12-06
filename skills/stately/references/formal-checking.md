@@ -28,12 +28,26 @@ bind reviewed application source bytes without uploading their contents.
 Runtime: Node 22.18–22.x or 23.6+, Bun 1.1.5+, or Deno 2+; the shell launcher
 selects an available runtime. Deno uses `--allow-all` so supervision can inspect
 protected `/proc` entries without requiring an external `ps`; model/view code
-and downloaded-tool execution are trusted, as with Node/Bun. The repository itself requires Node 24. Java 11+
+and downloaded-tool execution are trusted, as with Node/Bun. The repository itself requires Node 26. Java 11+
 is used when available or configured by `JAVA`; otherwise an official Temurin
 25 JRE is provisioned into the user's Stately cache. TLC 1.7.4 is downloaded with
 its pinned SHA-256. Downloads use HTTPS and checksum validation. `TLA2TOOLS`
 selects another jar; record its actual version/digest and validate compatibility.
 `STATELY_TLC_JAVA`/`STATELY_TLC_JAR` are equivalent explicit overrides.
+On Linux and macOS, an installed
+[everystate](https://github.com/mattzcarey/everystate) binary (MIT, tested at
+0.4.1) runs the model checking instead of TLC. The runner uses
+`STATELY_EVERYSTATE` when it names a binary, otherwise `everystate` on PATH.
+A binary on PATH that the runner cannot prepare falls back to TLC.
+`STATELY_EVERYSTATE=0` forces TLC. Stately does not download it. When the user
+asks to use everystate, locate the binary (a path the user gives, or
+`command -v everystate`) and set `STATELY_EVERYSTATE` to it for that run. If it
+is not installed, tell the user to install it from
+https://github.com/mattzcarey/everystate; do not download it. SANY still runs on Java to read the spec. everystate
+names a parameterized step `Bump(1)`; the runner rewrites it to TLC's `Bump`, so
+views receive the same action names. Variables in printed states can appear in
+a different order than TLC prints them. The result names `everystate` as its
+checker, with the binary's version and SHA-256 in its bounds.
 A cold cache prints progress to stderr, for example
 `Downloading Temurin JRE 25 (56 MB) into CACHE ...` (the size varies by
 platform), `Downloading TLC 1.7.4 (2 MB) ...`, and `Ready`; `render` prints the same for Pele. A warm cache prints nothing, and
@@ -78,6 +92,17 @@ neither copied nor gate freshness. The selected view executes once in its origin
 observed view-file changes invalidate publication. Imported JS dependencies,
 external effects, and model/application refinement remain explicit assumptions.
 
+To start from an existing spec, `stately-check infer-view SPEC.tla --out NEW_VIEW.mjs [--config FILE] [--state VAR[.FIELD] ...] [--json]`
+writes a view whose `state` returns the spec's control variables: `pc` when
+declared (one region per key), otherwise every variable or record field
+compared with a string literal or with a model value bound in the
+configuration (the `.cfg` beside the spec by default), or the variables passed
+with `--state`. The representative corpus in `plugins/stately/evals/tla-corpus`
+pins the inferred views and resulting graphs; regenerate it with
+`node plugins/stately/evals/tla-corpus/generate.mjs`. Several variables become
+parallel regions. The file is an ordinary view; review and relabel it before
+publishing.
+
 Read [model-authoring.md](model-authoring.md) before authoring the model or
 view. It covers rule rigor, terminal stutters, human labels, parallel-region
 conditions, safe coarsening, and report interpretation. A view may export
@@ -86,18 +111,18 @@ conditions, safe coarsening, and report interpretation. A view may export
 rather than TLA+ identifiers. Adapt this example to every actual state/action:
 
 ```js
-export const title = 'Payment cancellation';
+export const title = "Payment cancellation";
 const phases = {
-  ready: 'Ready',
-  paying: 'Payment pending',
-  cancelled: 'Cancelled',
-  paid: 'Paid',
+  ready: "Ready",
+  paying: "Payment pending",
+  cancelled: "Cancelled",
+  paid: "Paid",
 };
 const actions = {
-  StartPayment: 'You start checkout',
-  Cancel: 'You cancel checkout',
-  ConfirmPayment: 'The provider confirms payment',
-  Done: 'Checkout stays finished',
+  StartPayment: "You start checkout",
+  Cancel: "You cancel checkout",
+  ConfirmPayment: "The provider confirms payment",
+  Done: "Checkout stays finished",
 };
 export const state = ({ phase }) => phases[phase];
 export const step = (action) => actions[action];
@@ -189,7 +214,7 @@ checker artifacts remain unchanged. Keep complete test output locally and cite
 it. Model playback and application tests stay distinct.
 
 `freshness` resolves `recheck.sourceFiles` inside the chosen physical workspace
-using that workspace as the base for relative source paths, and emits ready-to-use `currentArtifacts` for `get_stately_check_result`. Select the equivalent project root to compare a moved or second checkout; the recorded original working directory remains provenance. Missing
+using that workspace as the base for relative source paths, and emits ready-to-use `currentArtifacts` for `get_stately_check_result`. Select the equivalent project root to compare a moved or second checkout. All `recheck` paths are relative to the workspace root, and `recheck.workingDirectory` is only the workspace folder name; Stately never stores absolute local paths and strips them from older reports. Missing
 files are stale; absent mappings remain unknown. It rejects traversal and
 symlink escapes instead of following paths into another checkout. The explicit workspace argument selects both the coordinate root and permitted reads. Never broaden
 the workspace just to satisfy a saved path. Compared hashes describe that point
@@ -224,15 +249,7 @@ Example provenance (replace every value with the actual run):
 ```json
 {
   "version": "actual TLC version and revision",
-  "command": [
-    "java",
-    "-jar",
-    "tla2tools.jar",
-    "-dumpTrace",
-    "json",
-    "trace.json",
-    "Checkout.tla"
-  ],
+  "command": ["java", "-jar", "tla2tools.jar", "-dumpTrace", "json", "trace.json", "Checkout.tla"],
   "bounds": { "constants": "exact constants/constraints from this run" },
   "assumptions": ["reviewed model assumptions and omissions"],
   "rule": { "kind": "invariant", "name": "CancelledNeverCharged" }
@@ -286,15 +303,21 @@ a variable bounded by the declared domain (`CONSTRAINT InDomain`). An event is
 one TLA+ action that applies the selected transitions, then eventless
 transitions and state completion events until nothing more is enabled. Guards,
 assignments, entry and exit actions, payload fields, and `in()` translate from
-the rules expression grammar. Rule kinds map as follows:
+the rules expression grammar, together with the inline guards and assignments the
+native checker reads from the model. Each microstep follows XState v6: exit
+actions run first, then each selected transition's assignments, which read the
+context from before the microstep and replace the context in document order,
+then entry actions. State completion events queue in entry order and have type
+`xstate.done.state`. An unhandled event still runs eventless transitions, whose
+`in()` checks read the current configuration. Rule kinds map as follows:
 
-| Rule kind | TLC |
-| --- | --- |
-| never | INVARIANT |
-| reachable | INVARIANT on the negation; the TLC verdict is inverted and a counterexample is the witness |
-| initially | PROPERTY on a state predicate (initial states only) |
-| eventually, eventually-always, leads-to | temporal PROPERTY |
-| no-dead-ends | CHECK_DEADLOCK TRUE; `allowFinal` adds a stuttering `Done` action |
+| Rule kind                               | TLC                                                                                        |
+| --------------------------------------- | ------------------------------------------------------------------------------------------ |
+| never                                   | INVARIANT                                                                                  |
+| reachable                               | INVARIANT on the negation; the TLC verdict is inverted and a counterexample is the witness |
+| initially                               | PROPERTY on a state predicate (initial states only)                                        |
+| eventually, eventually-always, leads-to | temporal PROPERTY                                                                          |
+| no-dead-ends                            | CHECK_DEADLOCK TRUE; `allowFinal` adds a stuttering `Done` action                          |
 
 Fairness `weak` becomes `WF_vars(Next)`; a per-event list adds `WF_vars(E_<event>)`
 for each listed event; `none` adds no fairness.
@@ -302,20 +325,68 @@ for each listed event; `none` adds no fairness.
 Rejected, with the reason in the error: a guard or assignment without an
 expression, history and choice states, `event.*` outside a handler whose event
 declares that payload field, truthiness or mixed-type comparisons, real numbers,
-more than one no-dead-ends rule, and transitions in different parallel regions
-that can fire together with overlapping exit sets. Preserve the model instead of
+more than one no-dead-ends rule, wildcard events (`*` and `prefix.*`),
+transition context updates and `xstate.raise` actions (both also stop the native
+checker), and two transitions that can run in one microstep with overlapping exit
+sets: transitions in different parallel regions for the same event, or eventless
+transitions on a state and on its descendant with a parallel state between them.
+Preserve the model instead of
 deleting semantic fields to force an export; the native checker can still check
 it.
 
 Known differences from the native checker, each documented rather than hidden:
 a liveness counterexample may list a different successor at the boundary of the
 explored states; a self-transition under per-event fairness is a real step for
-TLC but a repeat of the same state for the native checker; when two regions fire
-on one event, TLC runs their actions in document order of the regions, which the
-native checker also does, but action order across regions is not asserted by
-any rule.
+TLC but a repeat of the same state for the native checker.
 
 The `native-tla.test.mjs` suite under `evals/native-check` runs the native checker
 and TLC on the same fixtures and requires identical verdicts and identical
 counterexample lengths. The corpus measurement script `native-tla-measure.mjs`
 does the same for every corpus case.
+
+## Export to Lean
+
+`stately-check export --format lean` writes the same two inputs as one Lean 4
+file. The file uses Lean core only (no Mathlib).
+
+```sh
+sh SKILL_DIR/scripts/stately-check export model.json rules.json new-export --module Checkout --format lean
+lean new-export/Checkout.lean
+```
+
+The output directory holds `<module>.lean` and `manifest.json`. The manifest
+maps every rule to its Lean definition (`rule_<n>`) and records whether the file
+evaluates it.
+
+Encoding: `State` is a configuration bitmask (bit `i` is node `i` in document
+order, listed in the file header) plus a `Ctx` record with one typed field per
+bounded context variable. `step` runs one macrostep with the same semantics as
+the TLA+ export. `Reachable` is the inductive set of states reachable from the
+initial states, where a state outside its domains is recorded but not expanded.
+Each rule becomes a `Bool` predicate on `State`, followed by a comment with the
+theorem it corresponds to. The file does not prove these theorems yet.
+
+To compare verdicts, evaluate the file's `summary`:
+
+```lean
+#eval IO.println Checkout.summary
+```
+
+`summary` explores the reachable states breadth first and prints JSON with the
+explored state count, the count of states outside their domains, and a verdict
+for each `never`, `initially`, `reachable` and `no-dead-ends` rule, keyed by the
+native rule id. Liveness rules (`eventually`, `eventually-always`, `leads-to`)
+are type-checked but not evaluated.
+
+The export uses the same microstep semantics and rejects everything the TLA+
+export rejects, except that it accepts more than one no-dead-ends rule. It also
+rejects values Lean cannot type: a context variable or payload field with mixed value types,
+an initial value that does not match its domain, and an assignment whose type
+differs from its variable. Division by zero gives 0 in Lean; the native checker
+marks that state as outside its domain.
+
+The `native-lean.test.mjs` suite under `evals/native-check` exports every
+corpus model that the native checker fully decides, runs Lean on it, and
+requires the same explored state count, boundary state count and safety
+verdicts. The parity tests run when `lean` is installed (`LEAN`,
+`~/.cache/stately/elan/bin/lean`, or `PATH`) and are skipped otherwise.

@@ -4,6 +4,7 @@ import { pathToFileURL } from 'node:url';
 import { inspect } from 'node:util';
 import { check, PINNED_FLAGS } from './engine/run.ts';
 import { checkView } from './engine/frontends/view.ts';
+import { mergeCorrelatedRegions } from './correlated-regions.mjs';
 import { walk, bugs } from './engine/passes/reach.ts';
 import { project } from './engine/pipeline.ts';
 import { report as renderReport } from './engine/backends/report.ts';
@@ -14,7 +15,28 @@ import { sha256, entityId } from './check-result.mjs';
 import { completeHumanReport } from './check-scope.mjs';
 import { shareableDiagnostic } from './diagnostics.mjs';
 import { attachReport, checkReport, projectedView } from './checked-view.mjs';
-import { ensureToolchain, PROGRESS_PREFIX } from './toolchain.mjs';
+import {
+  ensureToolchain,
+  PROGRESS_PREFIX,
+  toolchainCache,
+} from './toolchain.mjs';
+import { everystateBinary, prepareEverystate } from './everystate-tlc.mjs';
+
+// An explicit STATELY_EVERYSTATE fails loudly. A binary found on PATH that
+// cannot be prepared falls back to TLC.
+function useEverystate(java) {
+  const binary = everystateBinary();
+  if (!binary) return undefined;
+  const prepare = () =>
+    prepareEverystate({ binary, java, cache: toolchainCache() });
+  if (process.env.STATELY_EVERYSTATE) return prepare();
+  try {
+    return prepare();
+  } catch (error) {
+    process.stderr.write(`Using TLC: ${error.message}\n`);
+    return undefined;
+  }
+}
 
 await new Promise((resolve) => {
   process.stdin.once('data', resolve);
@@ -51,6 +73,8 @@ try {
   );
   process.env.JAVA = toolchain.java;
   process.env.TLA2TOOLS = toolchain.jar;
+  const everystate = useEverystate(toolchain.java);
+  if (everystate) process.env.JAVA = everystate.launcher;
   const checked = await check(spec, config);
   const walked = walk(checked.graph);
   const found = [...(checked.paths ?? bugs(checked.graph, walked))].sort(
@@ -73,17 +97,19 @@ try {
     ),
   };
   const checker = {
-    name: 'TLC',
-    version: toolchain.version,
+    name: everystate ? 'everystate' : 'TLC',
+    version: everystate?.version ?? toolchain.version,
     checkedAt: new Date().toISOString(),
-    command: [
-      toolchain.java,
-      '-cp',
-      toolchain.jar,
-      'tlc2.TLC',
-      ...PINNED_FLAGS,
-      spec,
-    ],
+    command: everystate
+      ? [everystate.binary, ...PINNED_FLAGS, spec]
+      : [
+          toolchain.java,
+          '-cp',
+          toolchain.jar,
+          'tlc2.TLC',
+          ...PINNED_FLAGS,
+          spec,
+        ],
     bounds: {
       configuration: artifacts.find((item) => item.role === 'config')?.path,
       configuredSections: checked.spec.written,
@@ -99,13 +125,19 @@ try {
         ? 'SANY loaded local module closure'
         : 'local EXTENDS/INSTANCE closure snapshot',
       tlcSha256: toolchain.sha256,
+      ...(everystate
+        ? {
+            everystateSha256: everystate.sha256,
+            parser: `SANY (${toolchain.version})`,
+          }
+        : {}),
       javaVersion: toolchain.javaVersion,
       javaOptionsConfigured: [
         'JAVA_TOOL_OPTIONS',
         'JDK_JAVA_OPTIONS',
         '_JAVA_OPTIONS',
       ].filter((name) => process.env[name]),
-      engineSource: `${engine.source}@${engine.commit} (${engine.version}; MIT; base ${engine.officialSource}@${engine.officialCommit}; native label/module provenance adaptations)`,
+      engineSource: `${engine.source}@${engine.commit} (${engine.version}; MIT; native label/module provenance adaptations)`,
     },
     assumptions: [
       ...(request.scope?.assumptions ?? [
@@ -226,14 +258,27 @@ try {
     for (const part of alias.parts) aliasNames.set(part.rule.name, file);
     outputRecords.push({ role: 'output', path: file, sha256: sha256(content) });
   }
+  // View callbacks run only after the raw checkpoint above, so an interrupted
+  // projection keeps the completed checker evidence.
+  const correlated = mergeCorrelatedRegions(
+    view,
+    walked.states.map((state) => state.vars),
+  );
+  checker.assumptions.push(...correlated.notes);
   const projected =
     found.length || !checked.paths
-      ? project(checked.graph, walked, view, found)
+      ? project(checked.graph, walked, correlated.view, found)
       : { chart: undefined, labels: undefined, stories: new Map() };
   const result = normalize(projected);
   let human = renderReport(checked, found, projected.chart, projected.stories);
   for (const [name, file] of aliasNames)
     human = human.replaceAll(`in tlc-${name}.out.`, `in ${file}.`);
+  // The engine's report sentences name TLC as the checker.
+  if (everystate)
+    human = human.replace(
+      /\bTLC(?= (?:reached|stopped|found|checks|explores|keeps|reports|does not)\b)/g,
+      'everystate',
+    );
   await writeFile(
     join(stage, 'compact-report.md'),
     shareableDiagnostic(human) + '\n',
