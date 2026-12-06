@@ -23,7 +23,7 @@ Everything below can arrive at the start or in the middle of a session. Handle e
 - **A request to ablate**: "ablate", "minimize the changes", "what's actually needed". See Ablate.
 - **A bare "done", "ok", "submitted", or "next"** after you showed a round means the person finished reviewing that round, not the session: run `etude digest <session>` and continue with Each round. When unsure which they mean, ask.
 
-Ask at most one question, and only when neither the goal nor the examples tell you what an input looks like.
+Ask at most one question, and only when neither the goal nor the examples tell you what an input looks like. The cost check for a paid API (see Rules for you) is separate and does not count toward this limit.
 
 ## Concepts
 
@@ -53,7 +53,7 @@ Ask at most one question, and only when neither the goal nor the examples tell y
 
 ## Setup
 
-1. `etude init <name> --goal "<goal>" [--examples <file>]`. Pass `--round-size N` for how many items the person reviews per round (default 6): 6 to 8 for quick outputs, 2 or 3 for outputs that take minutes to review (apps).
+1. `etude init <name> --goal "<goal>" [--examples <file>]`. Pass `--round-size N` for how many new and revised items each round has (default 6; rechecks of changed accepted outputs are extra): 6 to 8 for quick outputs, 2 or 3 for outputs that take minutes to review (apps).
 2. Adapt `program/run.ts` (and any prompt files it reads) to the goal. Keep it short and readable.
 3. Inputs. If the person gave fewer than about 8, write more with variety (easy, typical, awkward) and `etude add <session> inputs.json --generated`. If there are many, hold some out: `etude add <session> holdout.json --holdout-split`.
 4. Seed `rules.md` from what is known (the goal, their examples, memory files). One rule per line: `- R<n>: <rule>. (from <source>)`.

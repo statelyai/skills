@@ -47,14 +47,21 @@ export async function serve(session: Session, port: number) {
   const uiDir = join(ROOT, "ui");
 
   const server = createServer(async (req, res) => {
-    const url = new URL(req.url ?? "/", "http://x");
     const send = (status: number, body: string | Buffer, type = "application/json") => {
       res.writeHead(status, { "content-type": type, "cache-control": "no-store" });
       res.end(body);
     };
     const json = (value: unknown, status = 200) => send(status, JSON.stringify(value));
     try {
-      if (url.pathname === "/api/stamp") return json({ stamp: stamp(session) });
+      const url = new URL(req.url ?? "/", "http://x");
+      // Only the feed's own page may talk to it. A Host check stops DNS rebinding; an Origin check
+      // stops other pages (including a reviewed app on another local port) from posting feedback.
+      const { port: bound } = server.address() as { port: number };
+      const host = req.headers.host;
+      if (host !== `127.0.0.1:${bound}` && host !== `localhost:${bound}`) return send(403, "forbidden", "text/plain");
+      if (req.method !== "GET" && req.headers.origin !== undefined && req.headers.origin !== `http://${host}`) return send(403, "forbidden", "text/plain");
+      // The session dir tells `serve --detach` that a feed on this port is this session's.
+      if (url.pathname === "/api/stamp") return json({ stamp: stamp(session), dir: session.dir });
       if (url.pathname === "/api/state") {
         const rounds = session.roundNumbers();
         const n = Number(url.searchParams.get("round") ?? rounds.at(-1) ?? 0);
@@ -92,7 +99,9 @@ export async function serve(session: Session, port: number) {
       // An image an input points at (a path or data: URL in one of its fields), so the card
       // can show it. Only files named by that input are served.
       if (url.pathname === "/api/input-media") {
-        const input = session.input(url.searchParams.get("id") ?? "");
+        const id = url.searchParams.get("id") ?? "";
+        if (!/^[\w.-]+$/.test(id) || !existsSync(session.path("inputs", `${id}.json`))) return send(404, "not found", "text/plain");
+        const input = session.input(id);
         const field = mediaFields(input.data).find((m) => m.key === url.searchParams.get("key"));
         if (!field) return send(404, "not found", "text/plain");
         if (field.value.startsWith("data:")) {
@@ -113,10 +122,13 @@ export async function serve(session: Session, port: number) {
       if (url.pathname === "/api/app") {
         const rel = normalize(url.searchParams.get("path") ?? "");
         const file = join(session.dir, rel);
-        if (rel.startsWith("..") || !file.startsWith(session.dir + sep) || !existsSync(file)) return json({ error: "not found" }, 404);
+        // Only rendered app outputs, not any JSON file in the session.
+        if (rel.startsWith("..") || !rel.endsWith(".app.json") || !file.startsWith(session.dir + sep) || !existsSync(file)) return json({ error: "not found" }, 404);
         return json({ url: await proxyUrl(JSON.parse(readFileSync(file, "utf8"))) });
       }
       if (url.pathname === "/api/feedback" && req.method === "POST") {
+        // A JSON content type makes a cross-origin post need a preflight, which this server never grants.
+        if (!String(req.headers["content-type"]).startsWith("application/json")) return json({ error: "expected application/json" }, 415);
         const chunks: Buffer[] = [];
         for await (const chunk of req) chunks.push(chunk as Buffer);
         const feedback = JSON.parse(Buffer.concat(chunks).toString("utf8")) as Feedback;

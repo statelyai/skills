@@ -130,7 +130,7 @@ function renderDrawer() {
     h("p", { class: "md" }, `First try good: ${seen.n ? `${Math.round((100 * seen.acc) / seen.n)}%` : "–"} · kept: ${s.inputs.golden}`),
     chart(),
     h("h2", {}, "Keys"),
-    h("div", { class: "keys" }, ...[["j k", "next / previous"], ["a", "good"], ["r", "needs work"], ["s", "skip"], ["c", "compare"], ["← →", "collapse / expand"], ["f", "full screen"], ["v", "input beside output"], ["n", "note"], ["m", "use / review a page"], ["?", "this panel"], ["⌘↵", "submit"], ["select text, click a drawing or page", "comment"], ["⌘ + wheel", "zoom a drawing"]].map(([k, v]) => h("span", {}, h("kbd", {}, k), " ", v))),
+    h("div", { class: "keys" }, ...[["j k", "next / previous"], ["a", "good"], ["r", "needs work"], ["s", "skip"], ["c", "compare"], ["← →", "collapse / expand"], ["f", "full screen"], ...(wide() ? [["v", "input beside output"]] : []), ["n", "note"], ["m", "use / review a page"], ["?", "this panel"], ["⌘↵", "submit"], ["select text, click a drawing or page", "comment"], ["⌘ + wheel", "zoom a drawing"]].map(([k, v]) => h("span", {}, h("kbd", {}, k), " ", v))),
   );
 }
 function toggleDrawer(open = $("#drawer").hidden) {
@@ -189,7 +189,7 @@ function intro() {
     goalChanged ? h("div", { class: "callout prior" }, h("b", {}, "Goal changed since this round: "), d.config.goal) : null,
     summary,
     h("p", { class: "meta" },
-      [...counts.map(([k, n]) => `${n} ${k.toLowerCase()}`), d.round?.unchanged?.length ? `${d.round.unchanged.length} accepted unchanged, hidden` : "", d.round?.waitingFixes ? `${d.round.waitingFixes} more to revise next round` : ""].filter(Boolean).join(" · "),
+      [...counts.map(([k, n]) => `${n} ${k.toLowerCase()}`), d.round?.unchanged?.length ? `${d.round.unchanged.length} accepted unchanged, hidden` : "", d.round?.waitingFixes ? `${d.round.waitingFixes} more fixes waiting` : ""].filter(Boolean).join(" · "),
       added ? h("button", { class: "link", onclick: () => toggleDrawer(true) }, `+${added} rules`) : null,
     ),
   );
@@ -333,6 +333,23 @@ function outputs(it, ri, comparing) {
   return grid;
 }
 
+/**
+ * A drawing from the program, made safe to inline in the feed: no scripts, event handlers,
+ * javascript: links, or embedded HTML, and its <style> rules apply to this drawing only.
+ * Parsed in an inert document, so nothing in it runs before it is cleaned.
+ */
+function safeSvg(markup) {
+  const svg = new DOMParser().parseFromString(markup, "text/html").querySelector("svg");
+  if (!svg) return null;
+  for (const el of svg.querySelectorAll("script, foreignObject")) el.remove();
+  for (const el of svg.querySelectorAll("set, animate")) if (/href/i.test(el.getAttribute("attributeName") ?? "")) el.remove();
+  for (const el of [svg, ...svg.querySelectorAll("*")])
+    for (const { name, value } of [...el.attributes])
+      if (/^on/i.test(name) || (/href$/i.test(name) && /^\s*javascript:/i.test(value))) el.removeAttribute(name);
+  for (const style of svg.querySelectorAll("style")) style.textContent = `@scope {\n${style.textContent}\n}`;
+  return document.importNode(svg, true);
+}
+
 function asText(value) {
   if (typeof value === "string") return value;
   if (value && typeof value === "object") for (const k of ["text", "markdown"]) if (typeof value[k] === "string") return value[k];
@@ -355,8 +372,12 @@ async function fillPane(it, p, body, grid) {
   if (kind === "html" || kind === "app") return body.append(await livePane(it, p, kind, content));
   // SVG drawing: pan/zoom shared across the card's panes, click to comment.
   const canvas = h("div", { class: "canvas", "data-pane": p.key });
-  canvas.innerHTML = content;
-  const svg = $("svg", canvas);
+  const svg = safeSvg(content);
+  if (!svg) return body.append(h("div", { class: "error" }, "The output is not an SVG drawing."));
+  canvas.append(svg);
+  // Pan and zoom need a viewBox of four space-separated numbers. Without one, use the drawing's size.
+  const size = (a, fallback) => parseFloat(svg.getAttribute(a)) || fallback;
+  svg.setAttribute("viewBox", (svg.getAttribute("viewBox") ?? `0 0 ${size("width", 300)} ${size("height", 150)}`).trim().split(/[\s,]+/).join(" "));
   svg.removeAttribute("width");
   svg.removeAttribute("height");
   svg.setAttribute("preserveAspectRatio", "xMidYMid meet");
@@ -490,10 +511,16 @@ function textView(it, text, paneKey, commentable) {
   // Split the text at comment and style boundaries. Each segment takes every style
   // covering it and the first comment covering it.
   const cuts = [...new Set([0, text.length, ...pins.flatMap((p) => [p.start, p.end]), ...styles.flatMap((r) => [r.start, r.end])])].filter((x) => x >= 0 && x <= text.length).sort((a, b) => a - b);
+  // Sweep the styles in start order, keeping only those still open, so a large JSON output
+  // (thousands of tokens) costs one pass instead of every style for every segment.
+  const byStart = [...styles].sort((x, y) => x.start - y.start);
+  let next = 0, open = [];
   for (let i = 0; i < cuts.length - 1; i++) {
     const [a, b] = [cuts[i], cuts[i + 1]];
     const pin = pins.find((p) => p.start <= a && p.end >= b);
-    const cls = styles.filter((r) => r.start <= a && r.end >= b).map((r) => r.cls).join(" ");
+    while (next < byStart.length && byStart[next].start <= a) open.push(byStart[next++]);
+    open = open.filter((r) => r.end > a);
+    const cls = open.filter((r) => r.end >= b).map((r) => r.cls).join(" ");
     const seg = cls ? h("span", { class: cls }, text.slice(a, b)) : text.slice(a, b);
     if (!pin) div.append(seg);
     else {
@@ -842,8 +869,12 @@ function rerenderCard(id, full = false) {
   if (!old || !it) return;
   const keep = !full && old.querySelector(".live-frame") ? old.querySelector(":scope > .outputs") : null;
   const fresh = card(it, Boolean(keep));
-  if (!keep) old.replaceWith(fresh);
-  else {
+  const fullAt = [...old.querySelectorAll("figure")].findIndex((f) => f.classList.contains("full"));
+  if (!keep) {
+    old.replaceWith(fresh);
+    // Stay full screen on the rebuilt figure; the old one is gone, and has-full would lock scrolling.
+    if (fullAt >= 0) toggleFull(fresh.querySelectorAll("figure")[fullAt] ?? null);
+  } else {
     const kids = [...fresh.children];
     const at = kids.findIndex((k) => k.classList.contains("outputs"));
     for (const c of [...old.children]) if (c !== keep) c.remove();
@@ -949,7 +980,7 @@ document.addEventListener("keydown", (e) => {
       return frame && frame.closest(".live").querySelector(`[data-mode="${modeOf(frame) === "review" ? "use" : "review"}"]`).click();
     }
     case "?": return toggleDrawer();
-    case "v": return setSide(!document.body.classList.contains("side"));
+    case "v": return wide() && setSide(!document.body.classList.contains("side"));
     case "f": {
       if (document.querySelector("figure.full")) return toggleFull(null);
       return toggleFull(document.querySelector(`.card[data-id="${CSS.escape(id)}"] figure.out`));
@@ -980,11 +1011,12 @@ async function submit(confirmed = false) {
     ]);
   $("#toast").hidden = true;
   const body = { round: state.roundN, overall: state.draft.overall?.trim() || undefined, items: {} };
+  // Unrated outputs keep their comments and preference; they come back next round with them.
   for (const [id, f] of Object.entries(state.draft.items)) {
-    if (!f.verdict) continue;
+    if (!f.verdict && !f.pick && !f.note?.trim() && !f.pins?.length) continue;
     body.items[id] = { verdict: f.verdict, pick: f.pick || undefined, note: f.note?.trim() || undefined, pins: f.pins?.length ? f.pins : undefined };
   }
-  const res = await fetch("/api/feedback", { method: "POST", body: JSON.stringify(body) });
+  const res = await fetch("/api/feedback", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
   const out = await res.json();
   if (!res.ok) return toast(`Submit failed: ${out.error ?? res.status}`);
   localStorage.removeItem(draftKey());
@@ -1005,23 +1037,33 @@ async function poll() {
 
 $("#submit").onclick = submit;
 $("#drawer-open").onclick = () => toggleDrawer();
+/** Save a display preference. A full localStorage only means it isn't remembered. */
+function remember(key, value) {
+  try {
+    localStorage.setItem(key, value);
+  } catch {
+    // Not remembered; the current page still uses it.
+  }
+}
+// Side by side needs a wide window (app.css hides the button below 900px).
+const wide = () => matchMedia("(min-width: 900px)").matches;
 // Layout: input above the outputs, or beside them. Remembered per browser.
-function setSide(on) {
+function setSide(on, save = true) {
   document.body.classList.toggle("side", on);
-  localStorage.setItem("etude:layout", on ? "side" : "stacked");
+  if (save) remember("etude:layout", on ? "side" : "stacked");
   $("#layout").setAttribute("aria-pressed", String(on));
 }
-setSide(localStorage.getItem("etude:layout") === "side");
+setSide(localStorage.getItem("etude:layout") === "side", false);
 $("#layout").onclick = () => setSide(!document.body.classList.contains("side"));
 
-function setTheme(theme) {
+function setTheme(theme, save = true) {
   document.documentElement.dataset.theme = theme;
-  localStorage.setItem("etude:theme", theme);
+  if (save) remember("etude:theme", theme);
   const next = theme === "dark" ? "light" : "dark";
   $("#theme").textContent = theme === "dark" ? "☀" : "☾";
   $("#theme").title = $("#theme").ariaLabel = `Switch to ${next} theme`;
 }
-setTheme(document.documentElement.dataset.theme);
+setTheme(document.documentElement.dataset.theme, false);
 $("#theme").onclick = () => setTheme(document.documentElement.dataset.theme === "dark" ? "light" : "dark");
 $("#drawer-close").onclick = () => toggleDrawer(false);
 $("#round-prev").onclick = () => load(state.roundN - 1);

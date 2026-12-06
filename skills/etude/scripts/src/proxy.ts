@@ -59,16 +59,22 @@ function overlay(res: import("node:http").ServerResponse) {
 
 function staticServer(root: string): Server {
   return createServer((req, res) => {
-    const url = new URL(req.url ?? "/", "http://x");
-    if (url.pathname === OVERLAY_PATH) return overlay(res);
-    let file = join(root, normalize(decodeURIComponent(url.pathname)));
-    if (file !== root && !file.startsWith(root + sep)) return res.writeHead(403).end();
-    if (existsSync(file) && statSync(file).isDirectory()) file = join(file, "index.html");
-    if (!existsSync(file)) return res.writeHead(404, { "content-type": "text/plain" }).end("not found");
-    const type = TYPES[extname(file)] ?? "application/octet-stream";
-    const body = readFileSync(file);
-    res.writeHead(200, { "content-type": type, "cache-control": "no-store" });
-    res.end(type.startsWith("text/html") ? inject(body.toString("utf8")) : body);
+    // This server runs in the feed's process: a bad request must not stop the feed.
+    try {
+      const url = new URL(req.url ?? "/", "http://x");
+      if (url.pathname === OVERLAY_PATH) return overlay(res);
+      let file = join(root, normalize(decodeURIComponent(url.pathname)));
+      if (file !== root && !file.startsWith(root + sep)) return res.writeHead(403).end();
+      if (existsSync(file) && statSync(file).isDirectory()) file = join(file, "index.html");
+      if (!existsSync(file)) return res.writeHead(404, { "content-type": "text/plain" }).end("not found");
+      const type = TYPES[extname(file)] ?? "application/octet-stream";
+      const body = readFileSync(file);
+      res.writeHead(200, { "content-type": type, "cache-control": "no-store" });
+      res.end(type.startsWith("text/html") ? inject(body.toString("utf8")) : body);
+    } catch (error) {
+      if (!res.headersSent) res.writeHead(400, { "content-type": "text/plain" });
+      res.end(String((error as Error).message));
+    }
   });
 }
 

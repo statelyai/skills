@@ -124,7 +124,8 @@ export interface Pin {
 }
 
 export interface ItemFeedback {
-  verdict: Verdict;
+  /** Absent when the person commented on an output without rating it. */
+  verdict?: Verdict;
   pick?: string;
   note?: string;
   pins?: Pin[];

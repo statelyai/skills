@@ -1,4 +1,4 @@
-import { copyFileSync, existsSync, readFileSync, writeFileSync, mkdirSync } from "node:fs";
+import { copyFileSync, existsSync, readFileSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
 import { basename, join, relative } from "node:path";
 import { gunzipSync } from "node:zlib";
 import { Session, artifactVersion, loadAdapter, pad, readJson, snapshotProgram, stableHash, writeJson } from "./session.ts";
@@ -13,6 +13,7 @@ import type {
   Feedback,
   Golden,
   InputRecord,
+  InputStatus,
   ItemFeedback,
   ItemKind,
   Pin,
@@ -49,17 +50,20 @@ async function runCandidates(
         const outFile = join(outDir, `${base}.json`);
         writeJson(outFile, result.output);
         candidate.outputFile = relative(session.dir, outFile);
+        let body: string | undefined;
         try {
           const rendered: Rendered = adapter.render(result.output, input);
-          const { kind, body } = typeof rendered === "string" ? { kind: "svg", body: rendered } : rendered;
-          const renderFile = join(outDir, `${base}.${RENDER_EXT[kind] ?? kind}`);
-          writeFileSync(renderFile, body);
+          const r = typeof rendered === "string" ? { kind: "svg", body: rendered } : rendered;
+          body = r.body;
+          const renderFile = join(outDir, `${base}.${RENDER_EXT[r.kind] ?? r.kind}`);
+          writeFileSync(renderFile, r.body);
           candidate.renderFile = relative(session.dir, renderFile);
         } catch (error) {
           candidate.error = `render failed: ${(error as Error).message}`;
         }
         candidate.metrics = adapter.metrics?.(result.output, input);
-        candidate.fingerprint = adapter.fingerprint?.(result.output) ?? stableHash(result.output);
+        // The render counts too: an output can name a file (an image) whose contents changed.
+        candidate.fingerprint = adapter.fingerprint?.(result.output) ?? stableHash([result.output, body]);
       }
       byInput.get(input.id)!.push(candidate);
     }
@@ -94,6 +98,19 @@ function lastShown(session: Session, inputId: string) {
 
 /** The primary candidate is the first variant's; verdicts and goldens apply to it. */
 export const primary = (item: RoundItem) => item.candidates[0];
+
+/** Whether the primary variant's program gives the same output for the same input, with the options it runs with. */
+function isDeterministic(config: SessionConfig, adapter: Adapter): boolean {
+  const options = { ...config.adapterOptions, ...config.variants[0]?.options };
+  return (options.deterministic as boolean | undefined) ?? adapter.deterministic ?? true;
+}
+
+/**
+ * Whether a rerun matches its accepted output. A live app can change behind the same
+ * descriptor (its folder or server), so it always counts as changed.
+ */
+const unchangedFrom = (golden: Golden, now: Candidate) =>
+  !now.error && !now.renderFile?.endsWith(".app.json") && now.fingerprint === golden.fingerprint;
 
 export interface NextOptions {
   /** Items this round (rechecks not counted). Default: config.roundSize. */
@@ -156,34 +173,79 @@ export async function createNextRound(session: Session, opts: NextOptions = {}):
     const minFresh = Math.min(2, Math.ceil(size / 3));
     let fixes: string[];
     if (opts.inputs?.length) {
-      for (const id of opts.inputs) if (!allInputs.has(id)) throw new Error(`Unknown input: ${id}`);
+      for (const id of opts.inputs) {
+        const input = allInputs.get(id);
+        if (!input) throw new Error(`Unknown input: ${id}`);
+        if (input.reference) throw new Error(`Input ${id} is a reference output with no input to run.`);
+      }
       fixes = opts.inputs.filter((id) => statuses.get(id) !== "unseen");
-      for (const id of opts.inputs) if (statuses.get(id) === "unseen") plan.set(id, "fresh");
+      // A named unseen holdout input is still an exam: it measures first-try quality.
+      for (const id of opts.inputs) if (statuses.get(id) === "unseen") plan.set(id, allInputs.get(id)!.split === "holdout" ? "exam" : "fresh");
     } else {
       fixes = [...statuses].filter(([, s]) => s === "open").map(([id]) => id)
         .sort((a, b) => (lastShown(session, a)?.n ?? 0) - (lastShown(session, b)?.n ?? 0));
     }
     const named = Boolean(opts.inputs?.length);
+    const namedFresh = [...plan.values()].filter((k) => k === "fresh").length;
     const fixSlots = named ? fixes.length : Math.max(0, size - (opts.fresh ?? minFresh));
     for (const id of fixes.slice(0, fixSlots)) plan.set(id, "revision");
-    const wanted = opts.fresh ?? Math.max(minFresh, size - plan.size);
+    // --fresh N counts named new inputs. Named inputs alone can fill the round; new ones only fill what is left.
+    const wanted = opts.fresh !== undefined ? Math.max(0, opts.fresh - namedFresh)
+      : named ? Math.max(0, size - plan.size)
+      : Math.max(minFresh, size - plan.size);
     const added = unseen("train").filter((id) => !plan.has(id)).slice(0, wanted);
     for (const id of added) plan.set(id, "fresh");
     if (added.length < wanted) shortOfFresh = wanted - added.length;
-    if (!named && opts.fresh === undefined) for (const id of fixes.slice(fixSlots)) if (plan.size < size) plan.set(id, "revision");
+    if (!named) for (const id of fixes.slice(fixSlots)) if (plan.size < size) plan.set(id, "revision");
     waitingFixes = fixes.filter((id) => !plan.has(id)).length;
   }
 
+  const variants = [...config.variants, ...(opts.extraVariants ?? [])];
+  const ids = variants.map((v) => v.id);
+  const duplicate = ids.find((id, i) => ids.indexOf(id) !== i);
+  if (duplicate) throw new Error(`Two variants have the id ${duplicate}. Give each variant its own id.`);
+
   const n = (latest ?? 0) + 1;
   const roundDir = session.path("rounds", pad(n));
+  // Reserve the round: a second `next` running at the same time fails here instead of writing over it.
+  mkdirSync(session.path("rounds"), { recursive: true });
+  try {
+    mkdirSync(roundDir);
+  } catch {
+    throw new Error(`Round ${n} is already being created. Wait for the other \`etude next\` to finish.`);
+  }
+  try {
+    return await fillRound(session, adapter, { n, roundDir, plan, variants, statuses, allInputs, shortOfFresh, waitingFixes, opts });
+  } catch (error) {
+    rmSync(roundDir, { recursive: true, force: true });
+    throw error;
+  }
+}
+
+async function fillRound(
+  session: Session,
+  adapter: Adapter,
+  { n, roundDir, plan, variants, statuses, allInputs, shortOfFresh, waitingFixes, opts }: {
+    n: number;
+    roundDir: string;
+    plan: Map<string, ItemKind>;
+    variants: Variant[];
+    statuses: Map<string, InputStatus>;
+    allInputs: Map<string, InputRecord>;
+    shortOfFresh: number;
+    waitingFixes: number;
+    opts: NextOptions;
+  },
+): Promise<Round> {
+  const config = session.config;
   const outDir = join(roundDir, "out");
   mkdirSync(outDir, { recursive: true });
-  const variants = [...config.variants, ...(opts.extraVariants ?? [])];
 
   // Regression gate. Deterministic adapters rerun every golden; others rerun a rotating sample.
   // Only outputs that changed (or failed) are shown: an identical accepted output needs no second look.
-  const deterministic = (config.adapterOptions.deterministic as boolean | undefined) ?? adapter.deterministic ?? true;
-  let goldens = session.goldens().filter((g) => !plan.has(g.inputId) && allInputs.has(g.inputId));
+  // A rejected input keeps its old golden as a baseline, but it waits as a fix, not as a recheck.
+  const deterministic = isDeterministic(config, adapter);
+  let goldens = session.goldens().filter((g) => !plan.has(g.inputId) && allInputs.has(g.inputId) && statuses.get(g.inputId) !== "open");
   if (!deterministic) {
     const shown = new Map<string, number>();
     for (const r of session.roundNumbers()) {
@@ -199,9 +261,11 @@ export async function createNextRound(session: Session, opts: NextOptions = {}):
   const unchanged: string[] = [];
   for (const golden of goldens) {
     const [candidate] = goldenRuns.get(golden.inputId)!;
-    if (candidate!.error || candidate!.fingerprint !== golden.fingerprint) regressions.push({ golden, candidate: candidate! });
-    else unchanged.push(golden.inputId);
+    if (unchangedFrom(golden, candidate!)) unchanged.push(golden.inputId);
+    else regressions.push({ golden, candidate: candidate! });
   }
+  if (!plan.size && !regressions.length)
+    throw new Error("Nothing to review: no open, changed, or unseen inputs. Add inputs (etude add --generated).");
 
   const planned = [...plan.keys()].map((id) => allInputs.get(id)!);
   const runs = await runCandidates(session, adapter, planned, variants, outDir);
@@ -247,7 +311,7 @@ export async function check(session: Session, opts: { all?: boolean } = {}) {
   const adapter = await loadAdapter(config.adapter);
   const inputs = new Map(session.inputs().map((i) => [i.id, i]));
   // Outputs of non-deterministic programs differ every run, so comparing goldens is meaningless here.
-  const deterministic = (config.adapterOptions.deterministic as boolean | undefined) ?? adapter.deterministic ?? true;
+  const deterministic = isDeterministic(config, adapter);
   // --all reruns every golden anyway (ablation); the caller judges changed outputs.
   const goldens = deterministic || opts.all ? session.goldens().filter((g) => inputs.has(g.inputId)) : [];
   const open = [...session.statuses()].filter(([, s]) => s === "open").map(([id]) => inputs.get(id)!);
@@ -255,7 +319,7 @@ export async function check(session: Session, opts: { all?: boolean } = {}) {
   const runs = await runCandidates(session, adapter, targets, [config.variants[0]!], session.path(".check"));
   const changedGoldens = goldens
     .map((g) => ({ golden: g, now: runs.get(g.inputId)![0]! }))
-    .filter(({ golden, now }) => now.error || now.fingerprint !== golden.fingerprint)
+    .filter(({ golden, now }) => !unchangedFrom(golden, now))
     .map(({ golden, now }) => ({ id: golden.inputId, error: now.error, delta: metricDelta(golden.metrics, now.metrics), render: now.renderFile && session.path(now.renderFile), accepted: golden.renderFile && session.path(golden.renderFile) }));
   const openItems = open.map((input) => {
     const now = runs.get(input.id)![0]!;
@@ -293,19 +357,22 @@ const fmt = (v?: number) => (v === undefined ? "–" : Number.isInteger(v) ? Str
 export function submitFeedback(session: Session, feedback: Feedback) {
   if (feedback.round !== session.latestRound()) throw new Error(`Round ${feedback.round} is not the latest round.`);
   const round = session.round(feedback.round);
-  writeJson(session.path("rounds", pad(feedback.round), "feedback.json"), feedback);
-  for (const item of round.items) {
-    const fb = feedback.items[item.inputId];
-    const cand = primary(item);
-    if (fb?.verdict !== "accept" || !cand || cand.error) continue;
-    // Copy the output next to the golden: rounds/ is scratch (gitignored), goldens are kept.
-    const keep = (file?: string) => {
-      if (!file) return undefined;
-      const to = join("goldens", "files", basename(file));
-      copyFileSync(session.path(file), session.path(to));
-      return to;
-    };
-    mkdirSync(session.path("goldens", "files"), { recursive: true });
+  const accepted = round.items.filter((item) => feedback.items[item.inputId]?.verdict === "accept");
+  const failed = accepted.filter((item) => !primary(item) || primary(item)!.error).map((item) => item.inputId);
+  if (failed.length) throw new Error(`Cannot accept ${failed.join(", ")}: the output failed. Mark it needs work or skip.`);
+  // Copy accepted outputs next to the goldens: rounds/ is scratch (gitignored), goldens are kept.
+  // Each round gets its own folder, so baselines that earlier rounds point at stay as they were.
+  const filesDir = join("goldens", "files", pad(round.n));
+  const keep = (file?: string) => {
+    if (!file) return undefined;
+    const to = join(filesDir, basename(file));
+    copyFileSync(session.path(file), session.path(to));
+    return to;
+  };
+  if (accepted.length) mkdirSync(session.path(filesDir), { recursive: true });
+  // Promote first and publish feedback.json last: a failed copy leaves the round open to resubmit.
+  for (const item of accepted) {
+    const cand = primary(item)!;
     const golden: Golden = {
       inputId: item.inputId,
       round: round.n,
@@ -319,6 +386,7 @@ export function submitFeedback(session: Session, feedback: Feedback) {
     };
     writeJson(session.path("goldens", `${item.inputId}.json`), golden);
   }
+  writeJson(session.path("rounds", pad(feedback.round), "feedback.json"), feedback);
   session.log({ event: "feedback", n: round.n, verdicts: Object.fromEntries(Object.entries(feedback.items).map(([k, v]) => [k, v.verdict])) });
 }
 
@@ -386,8 +454,9 @@ function defaultImport(raw: any, file: string, outputs = false): Omit<InputRecor
   return list.map((item, i) => {
     const obj = item && typeof item === "object" && !Array.isArray(item);
     const hasInput = obj && "input" in item;
-    const reference = obj ? !hasInput && "output" in item : outputs;
-    const wrapped = hasInput || (obj && reference);
+    const wrappedOutput = obj && !hasInput && "output" in item;
+    const reference = !hasInput && (wrappedOutput || outputs);
+    const wrapped = hasInput || wrappedOutput;
     const id = (wrapped && item.id) || (list.length === 1 ? base : `${base}-${i + 1}`);
     return {
       id: String(id).replace(/[^\w.-]/g, "_"),
@@ -421,8 +490,12 @@ export function importInputs(
       };
       if (!/^[\w.-]+$/.test(record.id)) throw new Error(`Input id must be filename-safe: ${record.id}`);
       const existing = session.path("inputs", `${record.id}.json`);
-      if (existsSync(existing) && JSON.parse(readFileSync(existing, "utf8")).split !== record.split)
-        throw new Error(`Input ${record.id} already exists with a different split. Give ${file}'s inputs distinct ids.`);
+      if (existsSync(existing)) {
+        // Rounds, feedback, and goldens refer to inputs by id, so an id keeps its data and split.
+        const old = readJson<InputRecord>(existing);
+        if (old.split !== record.split || stableHash([old.data, old.expected]) !== stableHash([record.data, record.expected]))
+          throw new Error(`Input ${record.id} already exists with different data or split. Give ${file}'s inputs distinct ids.`);
+      }
       writeJson(session.path("inputs", `${record.id}.json`), record);
       added.push(record.id);
     }

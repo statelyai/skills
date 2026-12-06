@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { copyFileSync, existsSync, openSync, readFileSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { resolve } from "node:path";
+import { relative, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { ROOT, Session, loadAdapter, readJson, sessionDir, writeJson } from "./session.ts";
 import { check, createNextRound, digest, importInputs } from "./round.ts";
@@ -79,7 +79,8 @@ async function runningServer(session: Session): Promise<{ pid: number; port: num
   const info = readJson<{ pid: number; port: number; url: string }>(session.path(".serve.json"));
   try {
     const res = await fetch(`${info.url}/api/stamp`, { signal: AbortSignal.timeout(1000) });
-    return res.ok ? info : undefined;
+    // Another session's feed can hold the port a stale .serve.json names.
+    return res.ok && (await res.json()).dir === session.dir ? info : undefined;
   } catch {
     return undefined;
   }
@@ -88,6 +89,14 @@ const fail = (msg: string): never => {
   console.error(msg);
   process.exit(1);
 };
+
+/** A count option: undefined when absent, else a whole number of at least `min`. */
+function count(name: string, value: string | undefined, min = 1): number | undefined {
+  if (value === undefined) return undefined;
+  const n = Number(value);
+  if (!Number.isInteger(n) || n < min) fail(`--${name} must be a whole number of at least ${min}, got ${value}`);
+  return n;
+}
 
 async function main() {
   if (!command || command === "help" || command === "--help" || !dir) return console.log(USAGE);
@@ -108,17 +117,22 @@ async function main() {
       goal: values.goal!,
       adapter: adapterName,
       adapterOptions: values.options ? JSON.parse(values.options) : {},
-      artifact,
+      // Relative to the session, so the session still finds its program after the project moves.
+      artifact: relative(root, artifact) || ".",
       variants: values.variants ? JSON.parse(values.variants) : [{ id: "main", label: "Output" }],
       // --fresh at init is from before round sizes; keep it so the size derives from it.
-      ...(values.fresh && !values["round-size"] ? { freshPerRound: Number(values.fresh) } : { roundSize: Number(values["round-size"] ?? 6) }),
-      streakTarget: Number(values.streak ?? 8),
+      ...(values.fresh && !values["round-size"] ? { freshPerRound: count("fresh", values.fresh, 0) } : { roundSize: count("round-size", values["round-size"]) ?? 6 }),
+      streakTarget: count("streak", values.streak) ?? 8,
       createdAt: new Date().toISOString(),
     };
     writeJson(resolve(root, "session.json"), config);
     mkdirSync(resolve(root, "inputs"), { recursive: true });
     // Commit the goal, rules, examples, goldens and program. Rounds are scratch.
-    writeFileSync(resolve(root, ".gitignore"), "rounds/\nlog.jsonl\n.check/\nserve.log\n.serve.json\n");
+    // Add to an existing .gitignore rather than replace it.
+    const gitignore = resolve(root, ".gitignore");
+    const kept = existsSync(gitignore) ? readFileSync(gitignore, "utf8") : "";
+    const missing = ["rounds/", "log.jsonl", ".check/", "serve.log", ".serve.json"].filter((l) => !kept.split("\n").includes(l));
+    if (missing.length) writeFileSync(gitignore, `${kept}${kept && !kept.endsWith("\n") ? "\n" : ""}${missing.join("\n")}\n`);
     writeFileSync(resolve(root, "rules.md"), `# Rules\n\n<!-- One rule per line: - R1: <rule>. (from r<round>: <inputIds>) -->\n`);
     console.log(`Initialized ${root} (adapter ${adapterName}, program ${artifact})`);
     if (values.examples) {
@@ -145,7 +159,8 @@ async function main() {
     case "goal": {
       const goal = positionals.slice(1).join(" ").trim();
       if (!goal) return console.log(session.config.goal);
-      const config = session.config;
+      // The stored config, not the resolved one, so the program path stays relative.
+      const config = readJson<SessionConfig>(session.path("session.json"));
       config.goals = [...(config.goals ?? []), { goal: config.goal, until: new Date().toISOString(), round: session.latestRound() }];
       config.goal = goal;
       writeJson(session.path("session.json"), config);
@@ -169,24 +184,23 @@ async function main() {
       });
       const notes = values.notes ? readJson<RoundNotes>(values.notes) : undefined;
       const round = await createNextRound(session, {
-        fresh: values.fresh ? Number(values.fresh) : undefined,
-        size: values.size ? Number(values.size) : undefined,
+        fresh: count("fresh", values.fresh, 0),
+        size: count("size", values.size),
         inputs: values.inputs?.split(",").map((s) => s.trim()).filter(Boolean),
         extraVariants: variants,
-        holdout: values.holdout ? Number(values.holdout) : undefined,
+        holdout: count("holdout", values.holdout),
         notes,
         allowUnsubmitted: values.force,
-        recheck: values.recheck === "all" ? Infinity : values.recheck ? Number(values.recheck) : undefined,
+        recheck: values.recheck === "all" ? Infinity : count("recheck", values.recheck, 0),
       });
-      const count = (k: string) => round.items.filter((i) => i.kind === k).length;
+      const kinds = (k: string) => round.items.filter((i) => i.kind === k).length;
       const errors = round.items.flatMap((i) => i.candidates.filter((c) => c.error).map((c) => `  ${i.inputId}.${c.id}: ${c.error}`));
-      console.log(`Round ${round.n} @ ${round.version}: ${count("revision")} revised, ${count("regression")} recheck, ${count("fresh")} new, ${count("exam")} holdout${round.unchanged?.length ? ` (${round.unchanged.length} accepted unchanged, hidden)` : ""}${round.waitingFixes ? `. ${round.waitingFixes} more to revise next round` : ""}`);
+      console.log(`Round ${round.n} @ ${round.version}: ${kinds("revision")} revised, ${kinds("regression")} recheck, ${kinds("fresh")} new, ${kinds("exam")} holdout${round.unchanged?.length ? ` (${round.unchanged.length} accepted unchanged, hidden)` : ""}${round.waitingFixes ? `. ${round.waitingFixes} more fixes waiting` : ""}`);
       if (errors.length) console.log(`Errors:\n${errors.join("\n")}`);
       if (errors.some((e) => /Operation not permitted|EPERM|sandbox/i.test(e)))
         console.log("The program looks blocked by a sandbox (its model calls need network and their own config). Rerun `etude next` outside the sandbox (with escalated permissions), or ask the person to run it.");
       if (round.shortOfFresh)
         console.log(`Out of new inputs: this round has ${round.shortOfFresh} fewer than asked for. Write more inputs (etude add ${session.config.name} <file> --generated) and they join the next round.`);
-      if (!round.items.length) console.log("Nothing to review: no open, changed, or unseen inputs. Add inputs (etude add --generated).");
       return;
     }
     case "serve": {

@@ -60,8 +60,10 @@ export class Session {
     return join(this.dir, ...parts);
   }
 
+  /** The config, with the program path resolved against the session folder. */
   get config(): SessionConfig {
-    return readJson(this.path("session.json"));
+    const config = readJson<SessionConfig>(this.path("session.json"));
+    return { ...config, artifact: resolve(this.dir, config.artifact) };
   }
 
   get rules(): string {

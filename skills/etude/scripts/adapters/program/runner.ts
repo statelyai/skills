@@ -48,9 +48,19 @@ const onPath = (bin: string) => {
 };
 const backend: "claude" | "codex" = job.options.llm ?? process.env.ETUDE_LLM ?? (onPath("claude") ? "claude" : "codex");
 
+// Model calls in flight. On a timeout the adapter stops this process (SIGTERM); stop them too,
+// or a retry can start a second call for the same input while the first one still runs.
+const children = new Set<ReturnType<typeof spawn>>();
+process.on("SIGTERM", () => {
+  for (const child of children) child.kill();
+  process.exit(143);
+});
+
 function exec(bin: string, args: string[], stdin: string, cwd?: string): Promise<string> {
   return new Promise((ok, fail) => {
     const child = spawn(bin, args, { stdio: ["pipe", "pipe", "pipe"], cwd });
+    children.add(child);
+    child.on("exit", () => children.delete(child));
     let out = "", err = "";
     child.stdout.on("data", (d) => (out += d));
     child.stderr.on("data", (d) => (err += d));
@@ -106,9 +116,12 @@ async function main() {
         inputId: input.id,
       };
       try {
-        out[input.id] = { output: await run(input.data, ctx) };
+        const output = await run(input.data, ctx);
+        if (output === undefined) throw new Error("run returned undefined. Return a string or a JSON value.");
+        // Serialize here, so an output JSON can't hold (a cycle, a BigInt) fails this input only.
+        out[input.id] = { output: JSON.parse(JSON.stringify(output)) };
       } catch (error) {
-        out[input.id] = { error: (error as Error).stack ?? String(error) };
+        out[input.id] = { error: error instanceof Error ? (error.stack ?? error.message) : String(error) };
       }
     }
   };
