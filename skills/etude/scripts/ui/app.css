@@ -220,6 +220,7 @@ kbd { font: 11px var(--mono); border: 1px solid var(--border-strong); border-rad
 .input dd ul { margin: 0; padding-left: 16px; }
 .input .field { margin-top: 8px; display: flex; flex-direction: column; gap: 2px; }
 .input .field .label { line-height: 16px; }
+.input .prose { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; max-width: 72ch; }
 pre.code { margin: 0; padding: 8px 10px; white-space: pre; overflow: auto; max-height: 60vh; font: 12px/1.55 var(--mono); color: var(--fg); background: var(--input); border: 1px solid var(--border); border-radius: 6px; tab-size: 2; }
 .tok-keyword { color: var(--guidance); }
 .tok-string { color: var(--success); }

@@ -266,6 +266,12 @@ function priorCallout(it) {
   );
 }
 
+const CODE_LINE = /^\s*(import|export|const|let|var|function|class|def|return|if|for|while)\b.*[({:=]|[{};]\s*$|=>|^\s*[<#]\w|^\s*\/\//;
+function looksLikeCode(text) {
+  const lines = text.split("\n").filter((l) => l.trim());
+  return lines.filter((l) => CODE_LINE.test(l)).length >= Math.max(1, lines.length / 4);
+}
+
 function inputBlock(data, media = []) {
   if (data === undefined) return null;
   const images = media.map((m) => h("figure", { class: "input-media" }, h("img", { src: m.url, alt: m.key || "input", loading: "lazy" }), m.key ? h("figcaption", {}, m.key) : null));
@@ -275,15 +281,17 @@ function inputBlock(data, media = []) {
   // Objects show field by field: short values in one line, long text and code as blocks.
   // A `lang` or `language` field names the language of the code fields.
   const body = h("div", { class: "body" });
-  const isCodeLike = (v) => typeof v === "string" && (v.includes("\n") || v.length > 140);
-  if (typeof data === "string") body.append(codeBlock(data, ""));
+  const isLong = (v) => typeof v === "string" && (v.includes("\n") || v.length > 140);
+  // Long strings are code only when they read like code; prose wraps as text.
+  const textField = (v, lang) => (looksLikeCode(v) ? codeBlock(v, lang) : h("p", { class: "prose" }, v));
+  if (typeof data === "string") body.append(textField(data, ""));
   else if (data && typeof data === "object" && !Array.isArray(data)) {
     const lang = String(data.lang ?? data.language ?? "");
     const short = h("dl");
     const long = [];
     for (const [k, v] of Object.entries(data)) {
       if (media.some((m) => m.key === k)) continue;
-      if (isCodeLike(v)) long.push(h("div", { class: "field" }, h("span", { class: "label" }, k), codeBlock(v, lang)));
+      if (isLong(v)) long.push(h("div", { class: "field" }, h("span", { class: "label" }, k), textField(v, lang)));
       else if (v && typeof v === "object") long.push(h("div", { class: "field" }, h("span", { class: "label" }, k), codeBlock(JSON.stringify(v, null, 2), "json")));
       else short.append(h("dt", {}, k), h("dd", {}, String(v)));
     }
