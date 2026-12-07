@@ -130,6 +130,7 @@ export class Session {
     for (const n of this.roundNumbers()) {
       const round = this.round(n);
       const fb = this.feedback(n);
+      for (const s of round.screened ?? []) status.set(s.inputId, "judged");
       for (const item of round.items) {
         const verdict = fb?.items[item.inputId]?.verdict;
         if (verdict === "accept") status.set(item.inputId, "golden");
@@ -183,6 +184,7 @@ export class Session {
         open: by("open"),
         golden: by("golden"),
         skipped: by("skipped"),
+        judged: by("judged"),
         holdoutUnseen: [...statusMap].filter(([id, s]) => s === "unseen" && holdout.has(id)).length,
       },
     };

@@ -2,6 +2,8 @@ import { copyFileSync, existsSync, readFileSync, rmSync, writeFileSync, mkdirSyn
 import { basename, join, relative } from "node:path";
 import { gunzipSync } from "node:zlib";
 import { Session, artifactVersion, loadAdapter, pad, readJson, snapshotProgram, stableHash, writeJson } from "./session.ts";
+import { closeProxies, snapshot } from "./snapshot.ts";
+import { caseFor, hasJudge, judgeTrust, pct, reviewItem, runJudge, type JudgeCase } from "./judge.ts";
 import type {
   Adapter,
   SessionConfig,
@@ -13,6 +15,7 @@ import type {
   Feedback,
   Golden,
   InputRecord,
+  Judgment,
   InputStatus,
   ItemFeedback,
   ItemKind,
@@ -36,6 +39,7 @@ async function runCandidates(
   const byInput = new Map<string, Candidate[]>(inputs.map((i) => [i.id, []]));
   if (!inputs.length) return byInput;
   const context = { goal: config.goal, rules: session.rules, examples: examples(session) };
+  let snapshots = false;
   for (const variant of variants) {
     const artifact = variant.artifact ?? config.artifact;
     const version = artifactVersion(artifact);
@@ -43,7 +47,7 @@ async function runCandidates(
     for (const input of inputs) {
       const result = results[input.id] ?? { error: "adapter returned no result" };
       const base = `${input.id}.${variant.id}`;
-      const candidate: Candidate = { id: variant.id, version };
+      const candidate: Candidate = { id: variant.id, version, ...(result.usage ? { usage: result.usage } : {}) };
       if (result.error !== undefined) {
         candidate.error = result.error;
       } else {
@@ -51,23 +55,34 @@ async function runCandidates(
         writeJson(outFile, result.output);
         candidate.outputFile = relative(session.dir, outFile);
         let body: string | undefined;
+        let kind: string | undefined;
         try {
           const rendered: Rendered = adapter.render(result.output, input);
           const r = typeof rendered === "string" ? { kind: "svg", body: rendered } : rendered;
-          body = r.body;
+          [body, kind] = [r.body, r.kind];
           const renderFile = join(outDir, `${base}.${RENDER_EXT[r.kind] ?? r.kind}`);
           writeFileSync(renderFile, r.body);
           candidate.renderFile = relative(session.dir, renderFile);
         } catch (error) {
           candidate.error = `render failed: ${(error as Error).message}`;
         }
+        // Pages: snapshot the DOM (a live app's fingerprint) and a screenshot (for the judge).
+        if (body !== undefined && (kind === "app" || kind === "html")) {
+          const snap = await snapshot(kind, body, join(outDir, base));
+          if (snap) {
+            snapshots = true;
+            const rel = (f?: string) => f && relative(session.dir, f);
+            candidate.snapshot = { dom: rel(snap.dom), screenshot: rel(snap.screenshot), fingerprint: snap.fingerprint, error: snap.error };
+          }
+        }
         candidate.metrics = adapter.metrics?.(result.output, input);
         // The render counts too: an output can name a file (an image) whose contents changed.
-        candidate.fingerprint = adapter.fingerprint?.(result.output) ?? stableHash([result.output, body]);
+        candidate.fingerprint = adapter.fingerprint?.(result.output) ?? stableHash([result.output, body, candidate.snapshot?.fingerprint]);
       }
       byInput.get(input.id)!.push(candidate);
     }
   }
+  if (snapshots) closeProxies();
   return byInput;
 }
 
@@ -107,10 +122,10 @@ function isDeterministic(config: SessionConfig, adapter: Adapter): boolean {
 
 /**
  * Whether a rerun matches its accepted output. A live app can change behind the same
- * descriptor (its folder or server), so it always counts as changed.
+ * descriptor (its folder or server), so it counts as changed unless a DOM snapshot was taken.
  */
 const unchangedFrom = (golden: Golden, now: Candidate) =>
-  !now.error && !now.renderFile?.endsWith(".app.json") && now.fingerprint === golden.fingerprint;
+  !now.error && (!now.renderFile?.endsWith(".app.json") || Boolean(now.snapshot?.fingerprint)) && now.fingerprint === golden.fingerprint;
 
 export interface NextOptions {
   /** Items this round (rechecks not counted). Default: config.roundSize. */
@@ -125,6 +140,10 @@ export interface NextOptions {
   allowUnsubmitted?: boolean;
   /** Accepted outputs to rerun this round (LLM programs). Default: config.regressionSample ?? 2. */
   recheck?: number;
+  /** Run this many new inputs and show only those the judge flags, plus a sample it passed. Needs a trusted judge. */
+  screen?: number;
+  /** Screen even when the judge isn't trusted yet. */
+  untrusted?: boolean;
 }
 
 /** Items per round. Sessions from before roundSize derive it from their new-inputs count. */
@@ -200,6 +219,19 @@ export async function createNextRound(session: Session, opts: NextOptions = {}):
     waitingFixes = fixes.filter((id) => !plan.has(id)).length;
   }
 
+  // Screening: more new inputs than a person could review, filtered by the judge in fillRound.
+  let screenPool: string[] = [];
+  if (opts.screen) {
+    if (!hasJudge(session)) throw new Error("--screen needs a judge. Add one with `etude judge <session> --init`.");
+    const trust = judgeTrust(session);
+    if (!trust.trusted && !opts.untrusted)
+      throw new Error(`The judge isn't trusted yet: ${trust.reasons.join("; ")}. Keep reviewing with the judge's drafts, or pass --untrusted.`);
+    // Screened inputs replace the new inputs the plan picked.
+    for (const [id, kind] of plan) if (kind === "fresh") plan.delete(id);
+    screenPool = unseen("train").filter((id) => !plan.has(id)).slice(0, opts.screen);
+    shortOfFresh = Math.max(0, opts.screen - screenPool.length);
+  }
+
   const variants = [...config.variants, ...(opts.extraVariants ?? [])];
   const ids = variants.map((v) => v.id);
   const duplicate = ids.find((id, i) => ids.indexOf(id) !== i);
@@ -215,7 +247,7 @@ export async function createNextRound(session: Session, opts: NextOptions = {}):
     throw new Error(`Round ${n} is already being created. Wait for the other \`etude next\` to finish.`);
   }
   try {
-    return await fillRound(session, adapter, { n, roundDir, plan, variants, statuses, allInputs, shortOfFresh, waitingFixes, opts });
+    return await fillRound(session, adapter, { n, roundDir, plan, screenPool, variants, statuses, allInputs, shortOfFresh, waitingFixes, opts });
   } catch (error) {
     rmSync(roundDir, { recursive: true, force: true });
     throw error;
@@ -225,10 +257,11 @@ export async function createNextRound(session: Session, opts: NextOptions = {}):
 async function fillRound(
   session: Session,
   adapter: Adapter,
-  { n, roundDir, plan, variants, statuses, allInputs, shortOfFresh, waitingFixes, opts }: {
+  { n, roundDir, plan, screenPool, variants, statuses, allInputs, shortOfFresh, waitingFixes, opts }: {
     n: number;
     roundDir: string;
     plan: Map<string, ItemKind>;
+    screenPool: string[];
     variants: Variant[];
     statuses: Map<string, InputStatus>;
     allInputs: Map<string, InputRecord>;
@@ -257,21 +290,51 @@ async function fillRound(
       .slice(0, opts.recheck ?? (opts.holdout ? 0 : (config.regressionSample ?? 2)));
   }
   const goldenRuns = await runCandidates(session, adapter, goldens.map((g) => allInputs.get(g.inputId)!), [variants[0]!], join(roundDir, "golden-check"));
-  const regressions: { golden: Golden; candidate: Candidate }[] = [];
+  let regressions: { golden: Golden; candidate: Candidate }[] = [];
   const unchanged: string[] = [];
   for (const golden of goldens) {
     const [candidate] = goldenRuns.get(golden.inputId)!;
     if (unchangedFrom(golden, candidate!)) unchanged.push(golden.inputId);
     else regressions.push({ golden, candidate: candidate! });
   }
-  if (!plan.size && !regressions.length)
+  // A judge rates every output the person will see. Changed rechecks are judged against the
+  // accepted output; a trusted judge's confident pass hides them, like an identical output.
+  const judging = hasJudge(session);
+  const trusted = judging && judgeTrust(session).trusted;
+  const judgments = new Map<string, Judgment>();
+  const judgedSame: string[] = [];
+  if (judging && regressions.length) {
+    const cases = regressions.map(({ golden, candidate }) => caseFor(session, allInputs.get(golden.inputId)!, candidate, { ...golden, keep: keepNotes(session, golden) })).filter((c): c is JudgeCase => Boolean(c));
+    for (const [id, j] of await runJudge(session, cases)) judgments.set(id, j);
+    if (trusted) {
+      const same = (id: string) => judgments.get(id)?.verdict === "accept" && (judgments.get(id)?.confidence ?? 0) >= 0.8;
+      judgedSame.push(...regressions.filter((r) => same(r.golden.inputId)).map((r) => r.golden.inputId));
+      regressions = regressions.filter((r) => !same(r.golden.inputId));
+    }
+  }
+  if (!plan.size && !regressions.length && !screenPool.length)
     throw new Error("Nothing to review: no open, changed, or unseen inputs. Add inputs (etude add --generated).");
 
-  const planned = [...plan.keys()].map((id) => allInputs.get(id)!);
+  const planned = [...plan.keys(), ...screenPool].map((id) => allInputs.get(id)!);
   const runs = await runCandidates(session, adapter, planned, variants, outDir);
+  if (judging) {
+    const cases = planned.map((input) => caseFor(session, input, runs.get(input.id)![0]!)).filter((c): c is JudgeCase => Boolean(c));
+    for (const [id, j] of await runJudge(session, cases)) judgments.set(id, j);
+  }
+  // Screened inputs: the person sees what the judge flags (a reject, low confidence, an error)
+  // and a sample of what it passed, so its passes stay audited. The rest are recorded, not shown.
+  const screened: NonNullable<Round["screened"]> = [];
+  if (screenPool.length) {
+    const passed = screenPool.filter((id) => !runs.get(id)![0]!.error && judgments.get(id)?.verdict === "accept" && (judgments.get(id)?.confidence ?? 0) >= 0.8);
+    const audit = new Set([...passed].sort((a, b) => stableHash(a + n).localeCompare(stableHash(b + n))).slice(0, Math.max(1, Math.ceil(passed.length / 10))));
+    for (const id of screenPool) {
+      if (passed.includes(id) && !audit.has(id)) screened.push({ inputId: id, confidence: judgments.get(id)?.confidence, note: judgments.get(id)?.note });
+      else plan.set(id, "fresh");
+    }
+  }
   const items: RoundItem[] = [];
   for (const [id, kind] of plan) {
-    const item: RoundItem = { inputId: id, kind, candidates: runs.get(id)! };
+    const item: RoundItem = { inputId: id, kind, candidates: runs.get(id)!, ...(judgments.has(id) ? { judgment: judgments.get(id) } : {}) };
     const prev = kind === "revision" ? lastShown(session, id) : undefined;
     if (prev) {
       const before = primary(prev.item);
@@ -283,7 +346,7 @@ async function fillRound(
   }
   for (const { golden, candidate } of regressions) {
     const baseline: Baseline = { label: "golden", round: golden.round, version: golden.version, renderFile: golden.renderFile, metrics: golden.metrics };
-    items.push({ inputId: golden.inputId, kind: "regression", candidates: [candidate], baseline, response: opts.notes?.items?.[golden.inputId] });
+    items.push({ inputId: golden.inputId, kind: "regression", candidates: [candidate], baseline, response: opts.notes?.items?.[golden.inputId], ...(judgments.has(golden.inputId) ? { judgment: judgments.get(golden.inputId) } : {}) });
   }
 
   const round: Round = {
@@ -297,6 +360,8 @@ async function fillRound(
     ...(unchanged.length ? { unchanged } : {}),
     ...(shortOfFresh ? { shortOfFresh } : {}),
     ...(waitingFixes ? { waitingFixes } : {}),
+    ...(judgedSame.length ? { judgedSame } : {}),
+    ...(screened.length ? { screened } : {}),
   };
   writeJson(join(roundDir, "round.json"), round);
   snapshotProgram(variants[0]!.artifact ?? config.artifact, join(roundDir, "program"));
@@ -305,8 +370,14 @@ async function fillRound(
   return round;
 }
 
+/** What the person said to keep in an accepted output, from the round that accepted it. */
+function keepNotes(session: Session, golden: Golden): string[] {
+  const f = session.feedback(golden.round)?.items[golden.inputId];
+  return [...(f?.pins ?? []).filter((p) => p.tone === "like").map((p) => p.note), ...(f?.note ? [f.note] : [])];
+}
+
 /** Dry run: how do goldens and open items look at the current artifact? Creates no round. */
-export async function check(session: Session, opts: { all?: boolean } = {}) {
+export async function check(session: Session, opts: { all?: boolean; noJudge?: boolean } = {}) {
   const config = session.config;
   const adapter = await loadAdapter(config.adapter);
   const inputs = new Map(session.inputs().map((i) => [i.id, i]));
@@ -317,17 +388,20 @@ export async function check(session: Session, opts: { all?: boolean } = {}) {
   const open = [...session.statuses()].filter(([, s]) => s === "open").map(([id]) => inputs.get(id)!);
   const targets = [...goldens.map((g) => inputs.get(g.inputId)!), ...open];
   const runs = await runCandidates(session, adapter, targets, [config.variants[0]!], session.path(".check"));
-  const changedGoldens = goldens
-    .map((g) => ({ golden: g, now: runs.get(g.inputId)![0]! }))
-    .filter(({ golden, now }) => !unchangedFrom(golden, now))
-    .map(({ golden, now }) => ({ id: golden.inputId, error: now.error, delta: metricDelta(golden.metrics, now.metrics), render: now.renderFile && session.path(now.renderFile), accepted: golden.renderFile && session.path(golden.renderFile) }));
+  const changed = goldens.map((g) => ({ golden: g, now: runs.get(g.inputId)![0]! })).filter(({ golden, now }) => !unchangedFrom(golden, now));
+  // With a judge, each changed output is judged against its accepted one: the oracle for ablation
+  // when model outputs differ run to run.
+  const judged = hasJudge(session) && !opts.noJudge
+    ? await runJudge(session, changed.map(({ golden, now }) => caseFor(session, inputs.get(golden.inputId)!, now, { ...golden, keep: keepNotes(session, golden) })).filter((c): c is JudgeCase => Boolean(c)))
+    : new Map<string, Judgment>();
+  const changedGoldens = changed.map(({ golden, now }) => ({ id: golden.inputId, error: now.error, delta: metricDelta(golden.metrics, now.metrics), render: now.renderFile && session.path(now.renderFile), accepted: golden.renderFile && session.path(golden.renderFile), judgment: judged.get(golden.inputId) }));
   const openItems = open.map((input) => {
     const now = runs.get(input.id)![0]!;
     const prev = lastShown(session, input.id);
     const before = prev && primary(prev.item);
     return { id: input.id, error: now.error, changed: now.fingerprint !== before?.fingerprint, delta: metricDelta(before?.metrics, now.metrics), render: now.renderFile && session.path(now.renderFile) };
   });
-  return { version: artifactVersion(config.artifact), deterministic, goldens: goldens.length, changedGoldens, openItems };
+  return { version: artifactVersion(config.artifact), deterministic, goldens: goldens.length, changedGoldens, openItems, judged: judged.size > 0 };
 }
 
 export function metricDelta(before?: Record<string, number>, after?: Record<string, number>) {
@@ -407,7 +481,10 @@ export function digest(session: Session, n = session.latestRound()): string {
     const f: ItemFeedback | undefined = fb.items[item.inputId];
     const cand = primary(item);
     const verdict = (f?.verdict ?? "unreviewed").toUpperCase();
-    if ((f?.verdict === "accept" || f?.verdict === "skip") && !f.note && !f.pins?.length) {
+    const review = reviewItem(item, f);
+    const judgeNews = review && (review.agree === false || review.deleted.length || review.edited.length);
+    const ownPins = (f?.pins ?? []).filter((p) => !(f?.judgeSeen === "after" && p.judge !== undefined && item.judgment?.pins?.[p.judge]?.note === p.note));
+    if ((f?.verdict === "accept" || f?.verdict === "skip") && !f.note && !ownPins.length && !judgeNews) {
       quiet.push(`${item.inputId} ${verdict} (${item.kind}${f.pick ? `, preferred ${f.pick}` : ""})`);
       continue;
     }
@@ -430,11 +507,36 @@ export function digest(session: Session, n = session.latestRound()): string {
     if (item.baseline) lines.push(`- vs ${item.baseline.label} (r${item.baseline.round}): ${JSON.stringify(metricDelta(item.baseline.metrics, cand?.metrics))}`);
     if (item.priorFeedback?.note) lines.push(`- earlier note: ${item.priorFeedback.note}`);
     if (f?.note) lines.push(`- **note:** ${f.note}`);
-    for (const pin of f?.pins ?? []) lines.push(`- ${pin.tone === "like" ? "**keep**" : "**fix**"} ${pin.candidateId && item.candidates.length > 1 ? `[${pin.candidateId}] ` : ""}${pinWhere(pin)}: ${pin.note}`);
+    // Judge comments revealed after a blind rating and left untouched aren't the person's words.
+    const untouched = (pin: Pin) => f?.judgeSeen === "after" && pin.judge !== undefined && item.judgment?.pins?.[pin.judge]?.note === pin.note;
+    for (const pin of (f?.pins ?? []).filter((p) => !untouched(p))) lines.push(`- ${pin.tone === "like" ? "**keep**" : "**fix**"} ${pin.candidateId && item.candidates.length > 1 ? `[${pin.candidateId}] ` : ""}${pinWhere(pin)}: ${pin.note}${pin.judge !== undefined ? ` (judge's comment, ${pin.note === item.judgment?.pins?.[pin.judge]?.note ? "kept" : "edited"} by the person)` : ""}`);
+    const j = item.judgment;
+    if (j?.error) lines.push(`- judge failed: ${clip(j.error, 200)}`);
+    else if (j) {
+      lines.push(`- judge: ${j.verdict?.toUpperCase()} (${pct(j.confidence)})${j.note ? `: ${j.note}` : ""}${review?.agree === false ? ` **the person said ${review.person?.toUpperCase()}${review.blind ? ", rating blind" : ""}**` : ""}`);
+      for (const e of review?.edited ?? []) lines.push(`- judge comment edited: "${clip(e.from, 200)}" → "${clip(e.to, 200)}"`);
+      for (const d of review?.deleted ?? []) lines.push(`- judge comment deleted (wrong): "${clip(d, 200)}"`);
+      if (review?.missed.length) lines.push(`- judge missed: ${review.missed.map((m) => `"${clip(m, 160)}"`).join("; ")}`);
+      if (review?.unreviewed.length) lines.push(`- judge comments shown after a blind rating, left as is (not reviewed): ${review.unreviewed.map((m) => `"${clip(m, 120)}"`).join("; ")}`);
+    }
     lines.push("");
   }
   if (quiet.length) lines.push("## Without comments", ...quiet.map((q) => `- ${q}`), "");
   if (round.unchanged?.length) lines.push(`Rechecked and identical to the accepted output (not shown): ${round.unchanged.join(", ")}`, "");
+  if (round.judgedSame?.length) lines.push(`Rechecked, changed, and passed by the judge against the accepted output (not shown): ${round.judgedSame.join(", ")}`, "");
+  if (round.screened?.length) lines.push(`New inputs the judge passed without a human look (not shown): ${round.screened.map((x) => x.inputId).join(", ")}`, "");
+  const judged = round.items.map((i) => reviewItem(i, fb.items[i.inputId])).filter((r) => r?.agree !== undefined);
+  if (judged.length) {
+    const agreed = judged.filter((r) => r!.agree).length, blind = judged.filter((r) => r!.blind);
+    const sum = (k: "kept" | "edited" | "deleted" | "missed") => judged.reduce((a, r) => a + r![k].length, 0);
+    const trust = judgeTrust(session);
+    lines.push("## Judge",
+      `- verdicts: agreed on ${agreed} of ${judged.length}${blind.length ? ` (blind: ${blind.filter((r) => r!.agree).length} of ${blind.length})` : ""}`,
+      `- comments: ${sum("kept")} kept, ${sum("edited")} edited, ${sum("deleted")} deleted, ${sum("missed")} missed`,
+      `- ${trust.trusted ? "trusted: it can screen new inputs (etude next --screen N)" : `not trusted yet: ${trust.reasons.join("; ")}`}`,
+      "- Update judge/judge.md from disagreements, edits, deletions, and misses (and judge/judge.ts if its prompt is the problem), then run `etude judge <session> --eval` to measure it on every rated output.",
+      "");
+  }
   if (n === session.latestRound()) {
     lines.push(`Next: apply this feedback (rules.md, program), run \`etude check ${session.config.name}\`, then \`etude next ${session.config.name} --notes <file>\` for round ${n + 1}. Finish the session only if the person asked to finish it.`);
   }

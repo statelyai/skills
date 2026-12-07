@@ -201,6 +201,19 @@ kbd { font: 11px var(--mono); border: 1px solid var(--border-strong); border-rad
 .verdict-tag.accept { color: var(--success); }
 .verdict-tag.reject { color: var(--danger); }
 .verdict-tag.skip { color: var(--fg-muted); }
+.judge-tag { font-size: 11px; font-weight: 500; color: var(--guidance); white-space: nowrap; }
+.judge-tag.reject { color: var(--danger); }
+.judge-tag.accept { color: var(--success); }
+.judge-tag.hidden, .judge-tag.failed { color: var(--fg-muted); }
+.callout.judge b { color: var(--guidance); }
+.verdicts button.suggested { border-style: dashed; border-color: var(--guidance); }
+.comments .judge-mark { margin-left: 6px; font-size: 11px; color: var(--guidance); }
+.comments .pin-note.editable { cursor: text; }
+.comments .pin-note.editable:hover { text-decoration: underline dotted var(--fg-muted); }
+.comments .pin-edit { width: 100%; font: inherit; }
+.checks { list-style: none; margin: 0 0 8px; padding: 0; font-size: 13px; }
+.checks li.met { color: var(--success); }
+.checks li .muted { color: var(--fg-muted); }
 
 .callout { font-size: 13px; color: var(--fg-muted); }
 .callout b { color: var(--fg); font-weight: 600; }
@@ -354,3 +367,4 @@ body.has-full { overflow: hidden; }
 .toast button:not(.primary) { border-color: var(--border-strong); }
 
 @media (prefers-reduced-motion: reduce) { button { transition: none; } }
+.hc-pin.judge circle { fill: var(--guidance); }

@@ -44,6 +44,7 @@ async function load(round) {
   state.data = data;
   state.roundN = data.round?.n ?? null;
   state.draft = loadDraft();
+  prefillJudge();
   if (changedRound) {
     state.compare.clear();
     state.collapsed.clear();
@@ -77,6 +78,41 @@ function fb(id) {
   if (!state.draft.items[id]) state.draft.items[id] = { verdict: null, pick: null, note: "", pins: [] };
   return state.draft.items[id];
 }
+// ---------- judge ----------
+// The judge's verdict is a suggestion (the person still rates); its comments become draft
+// comments the person keeps, edits, or deletes. "after": the judge stays hidden until the item
+// is rated, so the rating is blind. Holdout items are always rated blind.
+
+const pct = (x) => (x == null ? "–" : `${Math.round(x * 100)}%`);
+const judgeKey = () => `etude:judge:${state.data.config.name}`;
+const judgeAfter = () => localStorage.getItem(judgeKey()) === "after";
+const judgment = (id) => { const j = item(id)?.judgment; return j && !j.error ? j : null; };
+/** Whether the person can see the judge's take on an item now. */
+const judgeShown = (id) => Boolean(judgment(id)) && (!editable() || Boolean(state.draft.items[id]?.judgeSeen));
+const blindItem = (it) => judgeAfter() || it.kind === "exam";
+
+/** Put the judge's comments into the draft, once, and record when the person saw them. */
+function revealJudge(id) {
+  const j = judgment(id);
+  const f = fb(id);
+  if (!j || f.judgeSeen) return;
+  f.pins = [...(j.pins ?? []).map((p, i) => ({ ...p, judge: i })), ...(f.pins ?? [])];
+  f.judgeSeen = f.verdict ? "after" : "before";
+}
+
+function prefillJudge() {
+  if (!editable()) return;
+  let changed = false;
+  for (const it of items()) if (judgment(it.inputId) && !blindItem(it) && !state.draft.items[it.inputId]?.judgeSeen) revealJudge(it.inputId), (changed = true);
+  if (changed) saveDraft();
+}
+
+function setJudgeAfter(after) {
+  remember(judgeKey(), after ? "after" : "before");
+  prefillJudge();
+  renderAll();
+}
+
 function file(path) {
   if (!path) return Promise.resolve(null);
   if (!state.files.has(path)) state.files.set(path, fetch(`/api/file?path=${encodeURIComponent(path)}`).then((r) => (r.ok ? r.text() : null)));
@@ -99,10 +135,15 @@ function renderBar() {
 
   const s = d.stats;
   const rated = items().filter((i) => state.draft.items[i.inputId]?.verdict).length;
-  $("#stats").replaceChildren(
+  $("#stats").replaceChildren(...[
     h("span", {}, h("b", {}, `${rated}/${items().length}`), " rated"),
     h("span", { class: s.streak >= s.streakTarget ? "good" : "", title: "Consecutive new or holdout outputs that were good on first sight" }, "streak ", h("b", {}, `${s.streak}/${s.streakTarget}`)),
-  );
+    d.stop?.judge?.agreement != null ? h("span", { class: d.stop.judge.trusted ? "good" : "", title: `How often the judge's verdict matched yours (last 3 rounds). ${d.stop.judge.trusted ? "Trusted: it can screen new inputs." : `Not trusted yet: ${d.stop.judge.reasons.join("; ")}.`}` }, "judge ", h("b", {}, pct(d.stop.judge.agreement))) : null,
+  ].filter(Boolean));
+  const hasJudgments = items().some((i) => i.judgment);
+  $("#judge-mode").hidden = !hasJudgments;
+  $("#judge-mode").textContent = judgeAfter() ? "Judge after rating" : "Judge shown";
+  $("#judge-mode").setAttribute("aria-pressed", String(judgeAfter()));
   const rules = ruleLines(d.roundRules || d.rules || "");
   $("#drawer-open").textContent = rules.length ? `Rules ${rules.length}` : "Rules";
   const btn = $("#submit");
@@ -126,13 +167,28 @@ function renderDrawer() {
   $("#drawer-body").replaceChildren(
     h("h2", {}, "Goal"), h("p", { class: "md" }, d.config.goal),
     h("h2", {}, "Rules"), rulesBody,
+    ...progressSection(),
     h("h2", {}, "History"),
     h("p", { class: "md" }, `First try good: ${seen.n ? `${Math.round((100 * seen.acc) / seen.n)}%` : "–"} · kept: ${s.inputs.golden}`),
     chart(),
     h("h2", {}, "Keys"),
-    h("div", { class: "keys" }, ...[["j k", "next / previous"], ["a", "good"], ["r", "needs work"], ["s", "skip"], ["c", "compare"], ["← →", "collapse / expand"], ["f", "full screen"], ...(wide() ? [["v", "input beside output"]] : []), ["n", "note"], ["m", "use / review a page"], ["?", "this panel"], ["⌘↵", "submit"], ["select text, click a drawing or page", "comment"], ["⌘ + wheel", "zoom a drawing"]].map(([k, v]) => h("span", {}, h("kbd", {}, k), " ", v))),
+    h("div", { class: "keys" }, ...[["j k", "next / previous"], ["g", "judge shown / after rating"], ["a", "good"], ["r", "needs work"], ["s", "skip"], ["c", "compare"], ["← →", "collapse / expand"], ["f", "full screen"], ...(wide() ? [["v", "input beside output"]] : []), ["n", "note"], ["m", "use / review a page"], ["?", "this panel"], ["⌘↵", "submit"], ["select text, click a drawing or page", "comment"], ["⌘ + wheel", "zoom a drawing"]].map(([k, v]) => h("span", {}, h("kbd", {}, k), " ", v))),
   );
 }
+function progressSection() {
+  const d = state.data;
+  if (!d.stop) return [];
+  const spent = d.usage?.at(-1);
+  const money = (x) => (x == null ? null : x < 0.01 ? `$${x.toFixed(4)}` : `$${x.toFixed(2)}`);
+  const cost = (u) => [`${u.calls} model call${u.calls === 1 ? "" : "s"}`, money(u.costUsd), u.tokens ? `${u.tokens} tokens` : null].filter(Boolean).join(", ");
+  return [
+    h("h2", {}, d.stop.done ? "Done" : "Progress"),
+    h("ul", { class: "checks" }, ...d.stop.checks.map((c) => h("li", { class: c.met ? "met" : "" }, h("span", { "aria-hidden": "true" }, c.met ? "✓" : "·"), ` ${c.label}: `, h("span", { class: "muted" }, c.detail)))),
+    d.stop.judge ? h("p", { class: "md muted" }, d.stop.judge.trusted ? "The judge is trusted: the agent can screen new inputs with it." : `Judge not trusted yet: ${d.stop.judge.reasons.join("; ")}.`) : null,
+    spent && (spent.program.calls || spent.judge.calls) ? h("p", { class: "md muted" }, `This round: program ${cost(spent.program)}; judge ${cost(spent.judge)}.`) : null,
+  ];
+}
+
 function toggleDrawer(open = $("#drawer").hidden) {
   $("#drawer").hidden = !open;
   if (open) renderDrawer();
@@ -150,7 +206,9 @@ function notices() {
   const s = state.data.stats;
   const out = [];
   if (!state.roundN) out.push(h("div", { class: "notice" }, "No rounds yet. The agent is preparing the first round. It appears here when ready."));
-  if (s.streak >= s.streakTarget)
+  if (state.data.stop?.done)
+    out.push(h("div", { class: "notice done" }, "The stop rule is met: new outputs come out right on the first try. Stop here, or ask for a holdout round to confirm."));
+  else if (s.streak >= s.streakTarget)
     out.push(h("div", { class: "notice done" }, `${s.streak} outputs in a row were good on first sight. Ask for a holdout round to confirm, or stop here.`));
   return out;
 }
@@ -189,7 +247,7 @@ function intro() {
     goalChanged ? h("div", { class: "callout prior" }, h("b", {}, "Goal changed since this round: "), d.config.goal) : null,
     summary,
     h("p", { class: "meta" },
-      [...counts.map(([k, n]) => `${n} ${k.toLowerCase()}`), d.round?.unchanged?.length ? `${d.round.unchanged.length} accepted unchanged, hidden` : "", d.round?.waitingFixes ? `${d.round.waitingFixes} more fixes waiting` : ""].filter(Boolean).join(" · "),
+      [...counts.map(([k, n]) => `${n} ${k.toLowerCase()}`), d.round?.unchanged?.length ? `${d.round.unchanged.length} accepted unchanged, hidden` : "", d.round?.waitingFixes ? `${d.round.waitingFixes} more fixes waiting` : "", d.round?.judgedSame?.length ? `${d.round.judgedSame.length} changed but passed by the judge, hidden` : "", d.round?.screened?.length ? `${d.round.screened.length} new passed by the judge, hidden` : ""].filter(Boolean).join(" · "),
       added ? h("button", { class: "link", onclick: () => toggleDrawer(true) }, `+${added} rules`) : null,
     ),
   );
@@ -246,15 +304,26 @@ function card(it, skipOutputs = false) {
       h("span", { class: `badge ${it.kind}`, title: KIND[it.kind].title }, KIND[it.kind].label),
       h("h3", { title: meta?.title ? `${meta.title} (${id})` : id }, meta?.title ?? id),
       verdictLabel ? h("span", { class: `verdict-tag ${f.verdict}` }, verdictLabel) : null,
+      judgeChip(it),
       h("span", { class: "spacer" }),
       hasAlternatives ? h("button", { "aria-pressed": String(Boolean(comparing)), title: "Show previous, reference, or example outputs (c)", onclick: () => toggleCompare(id) }, "Compare") : null,
     ),
     priorCallout(it),
+    judgeShown(id) && it.judgment.note ? h("div", { class: "callout judge" }, h("b", {}, "Judge: "), it.judgment.note) : null,
     it.response ? h("div", { class: "callout response" }, h("b", {}, "Changed: "), it.response) : null,
     inputBlock(ri.data, ri.media),
     skipOutputs ? h("div", { class: "outputs" }) : outputs(it, ri, comparing),
     foot(it),
   );
+}
+
+function judgeChip(it) {
+  const j = it.judgment;
+  if (!j) return null;
+  if (j.error) return h("span", { class: "judge-tag failed", title: j.error }, "Judge failed");
+  if (!judgeShown(it.inputId)) return h("span", { class: "judge-tag hidden", title: it.kind === "exam" ? "Holdout items are rated before you see the judge." : "Rate first; the judge's take appears after." }, "Judge after you rate");
+  const label = { accept: "Good", reject: "Needs work" }[j.verdict];
+  return h("span", { class: `judge-tag ${j.verdict}`, title: "The judge's verdict. It's a suggestion: your rating decides." }, `Judge: ${label} · ${pct(j.confidence)}`);
 }
 
 function priorCallout(it) {
@@ -667,7 +736,7 @@ function syncFrame(frame) {
   const it = info && item(info.id);
   if (!it || !frame.contentWindow) return;
   const primaryId = it.candidates[0].id;
-  const own = (state.draft.items[info.id]?.pins ?? []).map((p, i) => ({ ...p, n: i + 1 })).filter((p) => p.selector && (p.candidateId ?? primaryId) === info.paneKey);
+  const own = (state.draft.items[info.id]?.pins ?? []).map((p, i) => ({ ...p, n: i + 1 })).filter((p) => (p.selector || (p.judge !== undefined && p.quote)) && (p.candidateId ?? primaryId) === info.paneKey);
   const prior = info.commentable ? (it.priorFeedback?.pins ?? []).map((p, i) => ({ ...p, n: i + 1, prior: true })).filter((p) => p.selector) : [];
   frame.contentWindow.postMessage({ etude: "set", mode: modeOf(frame), marks: info.view.marks ?? [], showMarks: info.showMarks ?? true, pins: [...prior, ...own] }, "*");
 }
@@ -708,11 +777,19 @@ function drawPins(it, svg, paneKey) {
   g.setAttribute("class", "hc-pins");
   const vb = svg.viewBox.baseVal;
   const r = Math.max(vb.width, vb.height) / 70;
-  const own = (state.draft.items[it.inputId]?.pins ?? []).map((p, i) => ({ p, n: i + 1, cls: "hc-pin" })).filter(({ p }) => p.x !== undefined && (p.candidateId ?? primaryId) === paneKey);
+  const own = (state.draft.items[it.inputId]?.pins ?? []).map((p, i) => ({ p: { ...p }, n: i + 1, cls: `hc-pin ${p.judge !== undefined ? "judge" : ""}` })).filter(({ p }) => (p.x !== undefined || p.targetId) && (p.candidateId ?? primaryId) === paneKey);
   const prior = paneKey === "baseline" && it.baseline?.label === "previous"
     ? (it.priorFeedback?.pins ?? []).map((p, i) => ({ p, n: i + 1, cls: "hc-pin prior" })).filter(({ p }) => p.x !== undefined && (p.candidateId ?? primaryId) === primaryId)
     : [];
   for (const { p, n, cls } of [...prior, ...own]) {
+    // A judge comment names an element, not a point: pin it at the element's center.
+    if (p.x === undefined && p.targetId) {
+      const el = svg.querySelector(`[data-etude-id="${CSS.escape(p.targetId)}"]`);
+      const box = el?.getBBox?.();
+      if (!box) continue;
+      p.x = Math.round(box.x + box.width / 2);
+      p.y = Math.round(box.y + box.height / 2);
+    }
     const pin = document.createElementNS("http://www.w3.org/2000/svg", "g");
     pin.setAttribute("class", cls);
     pin.innerHTML = `<circle cx="${p.x}" cy="${p.y}" r="${r}"/><text x="${p.x}" y="${p.y + r * 0.4}" font-size="${r * 1.1}">${n}</text><title>${esc(p.note)}</title>`;
@@ -838,7 +915,8 @@ function foot(it) {
   const id = it.inputId;
   const f = state.draft.items[id] ?? { verdict: null, pick: null, note: "", pins: [] };
   const ro = !editable();
-  const vbtn = (v, text, key) => h("button", { class: v, "aria-pressed": String(f.verdict === v), disabled: ro, onclick: (e) => { e.stopPropagation(); setVerdict(id, v); } }, text, h("kbd", {}, key));
+  const suggest = !f.verdict && judgeShown(id) ? judgment(id)?.verdict : null;
+  const vbtn = (v, text, key) => h("button", { class: `${v} ${suggest === v ? "suggested" : ""}`, title: suggest === v ? "The judge suggests this" : null, "aria-pressed": String(f.verdict === v), disabled: ro, onclick: (e) => { e.stopPropagation(); setVerdict(id, v); } }, text, h("kbd", {}, key));
   const prefer = it.candidates.length > 1
     ? [h("span", { class: "sep" }), ...it.candidates.map((c) => h("button", { class: "prefer", "aria-pressed": String(f.pick === c.id), disabled: ro, onclick: () => setPick(id, c.id) }, `Prefer ${variantLabel(c.id)}`)),
        h("button", { class: "prefer", "aria-pressed": String(f.pick === "same"), disabled: ro, onclick: () => setPick(id, "same") }, "Same")]
@@ -853,15 +931,43 @@ function foot(it) {
   note.addEventListener("keydown", (e) => {
     if (e.key === "Escape") note.blur();
   });
-  const pins = (f.pins ?? []).map((p, i) =>
-    h("li", {}, h("span", { class: `num ${p.tone === "like" ? "like" : ""}`, title: p.tone === "like" ? "Keep" : "Fix" }, i + 1),
-      h("span", {}, p.note, h("span", { class: "where" }, pinWhere(p), it.candidates.length > 1 && p.candidateId ? ` · ${variantLabel(p.candidateId.replace(/:text$/, ""))}` : "")),
-      ro ? null : h("button", { class: "ghost", title: "Remove comment", onclick: () => { fb(id).pins.splice(i, 1); saveDraft(); rerenderCard(id); } }, "×")),
-  );
+  const pins = (f.pins ?? []).map((p, i) => {
+    const fromJudge = p.judge !== undefined;
+    const edited = fromJudge && judgment(id)?.pins?.[p.judge]?.note !== p.note;
+    const text = h("span", { class: `pin-note ${ro ? "" : "editable"}`, title: ro ? null : "Click to edit", onclick: ro ? null : (e) => editPin(id, i, e.currentTarget) }, p.note);
+    return h("li", { class: fromJudge ? "from-judge" : "" }, h("span", { class: `num ${p.tone === "like" ? "like" : ""}`, title: p.tone === "like" ? "Keep" : "Fix" }, i + 1),
+      h("span", {}, text, fromJudge ? h("span", { class: "judge-mark", title: edited ? "The judge's comment, edited by you" : "The judge's comment. Delete it if it's wrong; edit it if it's partly right." }, edited ? "judge, edited" : "judge") : null,
+        h("span", { class: "where" }, pinWhere(p), it.candidates.length > 1 && p.candidateId ? ` · ${variantLabel(p.candidateId.replace(/:text$/, ""))}` : "")),
+      ro ? null : h("button", { class: "ghost", title: fromJudge ? "Delete: the judge was wrong" : "Remove comment", onclick: () => { fb(id).pins.splice(i, 1); saveDraft(); rerenderCard(id); } }, "×"));
+  });
   return h("footer", { class: "card-foot" },
     pins.length ? h("ul", { class: "comments" }, ...pins) : null,
     h("div", { class: "verdicts" }, vbtn("accept", "Good", "a"), vbtn("reject", "Needs work", "r"), vbtn("skip", "Skip", "s"), ...prefer, note),
   );
+}
+
+/** Edit a comment in place. Enter saves, Escape cancels, an empty note deletes it. */
+function editPin(id, i, span) {
+  if (span.querySelector("textarea")) return;
+  const pin = fb(id).pins[i];
+  const input = h("textarea", { class: "pin-edit", rows: 2 });
+  input.value = pin.note;
+  const done = (save) => {
+    if (save) {
+      const note = input.value.trim();
+      if (note) pin.note = note;
+      else fb(id).pins.splice(i, 1);
+      saveDraft();
+    }
+    rerenderCard(id);
+  };
+  input.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.shiftKey) e.preventDefault(), done(true);
+    else if (e.key === "Escape") e.stopPropagation(), done(false);
+  });
+  input.addEventListener("blur", () => done(true));
+  span.replaceChildren(input);
+  input.focus();
 }
 
 function pinWhere(p) {
@@ -900,6 +1006,8 @@ function setVerdict(id, v) {
   if (!editable() || !id) return;
   const f = fb(id);
   f.verdict = f.verdict === v ? null : v;
+  // A blind rating reveals the judge's take, now that it can't sway the verdict.
+  if (f.verdict) revealJudge(id);
   saveDraft();
   rerenderCard(id);
 }
@@ -988,6 +1096,7 @@ document.addEventListener("keydown", (e) => {
       return frame && frame.closest(".live").querySelector(`[data-mode="${modeOf(frame) === "review" ? "use" : "review"}"]`).click();
     }
     case "?": return toggleDrawer();
+    case "g": return items().some((i) => i.judgment) && setJudgeAfter(!judgeAfter());
     case "v": return wide() && setSide(!document.body.classList.contains("side"));
     case "f": {
       if (document.querySelector("figure.full")) return toggleFull(null);
@@ -1021,8 +1130,8 @@ async function submit(confirmed = false) {
   const body = { round: state.roundN, overall: state.draft.overall?.trim() || undefined, items: {} };
   // Unrated outputs keep their comments and preference; they come back next round with them.
   for (const [id, f] of Object.entries(state.draft.items)) {
-    if (!f.verdict && !f.pick && !f.note?.trim() && !f.pins?.length) continue;
-    body.items[id] = { verdict: f.verdict, pick: f.pick || undefined, note: f.note?.trim() || undefined, pins: f.pins?.length ? f.pins : undefined };
+    if (!f.verdict && !f.pick && !f.note?.trim() && !f.pins?.length && !f.judgeSeen) continue;
+    body.items[id] = { verdict: f.verdict, pick: f.pick || undefined, note: f.note?.trim() || undefined, pins: f.pins?.length ? f.pins : undefined, judgeSeen: f.judgeSeen };
   }
   const res = await fetch("/api/feedback", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
   const out = await res.json();
@@ -1045,6 +1154,7 @@ async function poll() {
 
 $("#submit").onclick = submit;
 $("#drawer-open").onclick = () => toggleDrawer();
+$("#judge-mode").onclick = () => setJudgeAfter(!judgeAfter());
 /** Save a display preference. A full localStorage only means it isn't remembered. */
 function remember(key, value) {
   try {

@@ -1,6 +1,7 @@
 export type Verdict = "accept" | "reject" | "skip";
 export type ItemKind = "fresh" | "revision" | "regression" | "exam";
-export type InputStatus = "unseen" | "open" | "golden" | "skipped";
+/** judged: a new input the judge passed in a screened round, without a human look. */
+export type InputStatus = "unseen" | "open" | "golden" | "skipped" | "judged";
 
 export interface SessionConfig {
   name: string;
@@ -25,7 +26,56 @@ export interface SessionConfig {
   streakTarget: number;
   /** Non-deterministic adapters: how many goldens to recheck per round. */
   regressionSample?: number;
+  /** When to call the session done. See StopRule. */
+  stop?: Partial<StopRule>;
+  /** Options for the judge (judge/judge.ts), merged over adapterOptions: model, llm, timeoutMs. */
+  judge?: Record<string, unknown>;
   createdAt: string;
+}
+
+/**
+ * The session is done when the last `rounds` submitted rounds each had at least `minItems`
+ * first-sight outputs (new or holdout) and at least `firstTry` of them were good; the latest
+ * holdout round (if the session has holdout inputs) met `firstTry`; and, with a judge, the judge
+ * agreed with the person on at least `judgeAgreement` of verdicts in those rounds.
+ */
+export interface StopRule {
+  firstTry: number;
+  rounds: number;
+  minItems: number;
+  judgeAgreement: number;
+}
+
+/** Time and model spend for one run of one input. */
+export interface Usage {
+  ms: number;
+  calls: number;
+  costUsd?: number;
+  tokens?: number;
+}
+
+/** A comment the judge pins to an output, anchored like a person's (quote, targetId, selector). */
+export interface JudgePin {
+  quote?: string;
+  start?: number;
+  end?: number;
+  targetId?: string;
+  selector?: string;
+  tone?: "like" | "fix";
+  note: string;
+}
+
+/** The judge's take on one output, made before the person sees it. */
+export interface Judgment {
+  verdict?: "accept" | "reject";
+  /** 0 to 1. */
+  confidence?: number;
+  note?: string;
+  pins?: JudgePin[];
+  /** Version of the judge (a hash of judge/). */
+  version?: string;
+  usage?: Usage;
+  error?: string;
 }
 
 export interface Variant {
@@ -62,6 +112,9 @@ export interface Candidate {
   metrics?: Record<string, number>;
   fingerprint?: string;
   error?: string;
+  usage?: Usage;
+  /** Page outputs (app, html) seen through headless Chrome: DOM and screenshot files, relative to the session. */
+  snapshot?: { dom?: string; screenshot?: string; fingerprint?: string; error?: string };
 }
 
 export interface Baseline {
@@ -81,6 +134,8 @@ export interface RoundItem {
   priorFeedback?: ItemFeedback;
   /** What the climber changed in response to priorFeedback. */
   response?: string;
+  /** The judge's take on the primary candidate, when the session has a judge. */
+  judgment?: Judgment;
 }
 
 export interface RoundNotes {
@@ -102,6 +157,10 @@ export interface Round {
   shortOfFresh?: number;
   /** Rejected inputs left for a later round because the round was full. */
   waitingFixes?: number;
+  /** Accepted outputs rerun this round that changed, but the judge (trusted) found as good. Not shown. */
+  judgedSame?: string[];
+  /** New inputs the judge passed in a screened round (`etude next --screen N`). Not shown. */
+  screened?: { inputId: string; confidence?: number; note?: string }[];
 }
 
 /**
@@ -121,6 +180,8 @@ export interface Pin {
   /** "like" marks something to keep. Default: something to fix. */
   tone?: "like" | "fix";
   note: string;
+  /** Index of the judge comment this started as (judgment.pins[judge]). Absent: the person wrote it. */
+  judge?: number;
 }
 
 export interface ItemFeedback {
@@ -129,6 +190,8 @@ export interface ItemFeedback {
   pick?: string;
   note?: string;
   pins?: Pin[];
+  /** When the person saw the judge's take: "before" rating, "after" rating, or never. */
+  judgeSeen?: "before" | "after";
 }
 
 export interface Feedback {
@@ -160,6 +223,7 @@ export interface MetricInfo {
 export interface RunResult {
   output?: unknown;
   error?: string;
+  usage?: Usage;
 }
 
 /**

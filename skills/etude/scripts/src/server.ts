@@ -4,6 +4,8 @@ import { extname, isAbsolute, join, normalize, sep } from "node:path";
 import { ROOT, Session, loadAdapter, pad } from "./session.ts";
 import { submitFeedback } from "./round.ts";
 import { proxyUrl } from "./proxy.ts";
+import { stopStatus, usageByRound } from "./progress.ts";
+import { judgeRoundStats } from "./judge.ts";
 import type { Feedback } from "./types.ts";
 
 const TYPES: Record<string, string> = {
@@ -83,6 +85,9 @@ export async function serve(session: Session, port: number) {
           feedback: n ? (session.feedback(n) ?? null) : null,
           latest: rounds.at(-1) ?? null,
           stats: session.stats(),
+          stop: stopStatus(session),
+          usage: usageByRound(session),
+          judgeRounds: Object.fromEntries(rounds.map((r) => [r, judgeRoundStats(session.round(r), session.feedback(r))]).filter(([, v]) => v)),
           goldens: session.goldens(),
           inputs: session.inputs().map(({ data: _data, expected: _expected, ...meta }) => meta),
           // Full input data (and human examples) only for the items in view.

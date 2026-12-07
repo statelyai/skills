@@ -52,6 +52,12 @@ export async function proxyUrl(target: { url?: string; dir?: string; entry?: str
   return `http://127.0.0.1:${proxy.port}${path}`;
 }
 
+/** Stop every proxy this process started (a CLI command would otherwise stay alive). */
+export function closeProxies() {
+  for (const { server } of proxies.values()) server.close();
+  proxies.clear();
+}
+
 function overlay(res: import("node:http").ServerResponse) {
   res.writeHead(200, { "content-type": TYPES[".js"]!, "cache-control": "no-store" });
   res.end(readFileSync(join(ROOT, "ui", "overlay.js")));

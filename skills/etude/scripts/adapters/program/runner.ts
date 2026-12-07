@@ -14,6 +14,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { AsyncLocalStorage } from "node:async_hooks";
 
 interface Example {
   inputId: string;
@@ -70,26 +71,67 @@ function exec(bin: string, args: string[], stdin: string, cwd?: string): Promise
   });
 }
 
+// Usage per input: wall time, model calls, and cost (claude) or tokens (codex) where the CLI reports them.
+interface Usage {
+  ms: number;
+  calls: number;
+  costUsd?: number;
+  tokens?: number;
+}
+const usage = new AsyncLocalStorage<Usage>();
+const count = (u: Partial<Usage>) => {
+  const at = usage.getStore();
+  if (!at) return;
+  at.calls++;
+  if (u.costUsd !== undefined) at.costUsd = (at.costUsd ?? 0) + u.costUsd;
+  if (u.tokens !== undefined) at.tokens = (at.tokens ?? 0) + u.tokens;
+};
+
 async function llm(prompt: string, opts: LlmOptions = {}): Promise<string> {
   const tools = opts.tools ?? [];
   const model = opts.model ?? job.options.model;
   if (backend === "claude") {
-    const args = ["-p", "--model", model ?? "sonnet", "--tools", tools.join(","), "--no-session-persistence", "--output-format", "text"];
+    // A bare model call: no MCP servers, skills, settings, or Claude Code's own system prompt.
+    // Without these flags each call carries the user's whole agent setup (hundreds of thousands of tokens).
+    const system = opts.system ?? (tools.length ? undefined : "Follow the instructions in the message.");
+    const args = ["-p", "--model", model ?? "sonnet", "--tools", tools.join(","), "--no-session-persistence", "--output-format", "json",
+      "--strict-mcp-config", "--disable-slash-commands", "--setting-sources", ""];
     if (tools.length) args.push("--allowedTools", ...tools);
-    if (opts.system) args.push("--system-prompt", opts.system);
-    return exec("claude", args, prompt, opts.cwd);
+    if (system) args.push("--system-prompt", system);
+    const raw = await exec("claude", args, prompt, opts.cwd);
+    let result: { result?: string; is_error?: boolean; total_cost_usd?: number };
+    try {
+      result = JSON.parse(raw);
+    } catch {
+      count({});
+      return raw;
+    }
+    count({ costUsd: result.total_cost_usd });
+    if (result.is_error) throw new Error(`claude: ${result.result}`);
+    return (result.result ?? "").trim();
   }
   // codex exec has no system prompt or tool list: the system text leads the prompt, and the
   // agent runs in a read-only sandbox, in `cwd` when tools were asked for, else an empty folder.
   const scratch = mkdtempSync(join(tmpdir(), "etude-codex-"));
   try {
     const last = join(scratch, "last.txt");
-    const args = ["exec", "--ephemeral", "--skip-git-repo-check", "-s", "read-only", "-C", tools.length && opts.cwd ? opts.cwd : scratch, "-o", last];
+    const args = ["exec", "--ephemeral", "--skip-git-repo-check", "--json", "-s", "read-only", "-C", tools.length && opts.cwd ? opts.cwd : scratch, "-o", last];
     // Claude model aliases mean nothing to codex; use its configured default.
     if (model && !/^(sonnet|opus|haiku|fable|claude)/.test(model)) args.push("-m", model);
     args.push("-");
     const text = [opts.system && `<instructions>\n${opts.system}\n</instructions>`, tools.length ? "" : "Answer from this message alone; don't run commands.", prompt].filter(Boolean).join("\n\n");
-    await exec("codex", args, text);
+    const events = await exec("codex", args, text);
+    // --json prints one event per line; turn.completed carries token usage.
+    let tokens = 0;
+    for (const line of events.split("\n")) {
+      try {
+        const e = JSON.parse(line);
+        if (e.type === "turn.completed" && e.usage) tokens += (e.usage.input_tokens ?? 0) + (e.usage.output_tokens ?? 0);
+      } catch {
+        // Not an event line.
+      }
+    }
+    count({ tokens: tokens || undefined });
     return readFileSync(last, "utf8").trim();
   } finally {
     rmSync(scratch, { recursive: true, force: true });
@@ -103,7 +145,7 @@ async function main() {
   if (!entry || !existsSync(entry)) throw new Error(`No program found. Write ${join(artifact, "run.ts")} exporting a default run(input, ctx).`);
   const run = (await import(pathToFileURL(entry).href)).default as (input: unknown, ctx: unknown) => unknown;
 
-  const out: Record<string, { output?: unknown; error?: string }> = {};
+  const out: Record<string, { output?: unknown; error?: string; usage?: Usage }> = {};
   const queue = [...job.inputs];
   const worker = async () => {
     for (let input = queue.shift(); input; input = queue.shift()) {
@@ -115,14 +157,18 @@ async function main() {
         options: { ...job.options, ...input.options },
         inputId: input.id,
       };
+      const used: Usage = { ms: 0, calls: 0 };
+      const started = performance.now();
       try {
-        const output = await run(input.data, ctx);
+        const output = await usage.run(used, () => run(input!.data, ctx));
         if (output === undefined) throw new Error("run returned undefined. Return a string or a JSON value.");
         // Serialize here, so an output JSON can't hold (a cycle, a BigInt) fails this input only.
         out[input.id] = { output: JSON.parse(JSON.stringify(output)) };
       } catch (error) {
         out[input.id] = { error: error instanceof Error ? (error.stack ?? error.message) : String(error) };
       }
+      used.ms = Math.round(performance.now() - started);
+      out[input.id]!.usage = used;
     }
   };
   await Promise.all(Array.from({ length: Number(job.options.concurrency ?? 4) }, worker));

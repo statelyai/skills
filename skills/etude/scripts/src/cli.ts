@@ -5,6 +5,10 @@ import { relative, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { ROOT, Session, loadAdapter, readJson, sessionDir, writeJson } from "./session.ts";
 import { check, createNextRound, digest, importInputs } from "./round.ts";
+import { evalJudge, hasJudge, initJudge, judgeRoundStats, pct } from "./judge.ts";
+import { money, stopStatus, usageByRound } from "./progress.ts";
+import { lintRules } from "./rules.ts";
+import { exportEval } from "./evalExport.ts";
 import { serve } from "./server.ts";
 import type { RoundNotes, SessionConfig, Variant } from "./types.ts";
 
@@ -22,6 +26,11 @@ A session is a name (stored in <project>/.etude/<name>) or a path.
                                              fixes first, then new inputs fill the round (at least 2 when size >= 4);
                                              --fresh N: exactly N new; --inputs: revise only these, new still fill the rest
   etude next <session> --holdout N           exam round: N unseen held-out inputs
+  etude next <session> --screen N [--untrusted]
+                                             run N new inputs; show only what the judge flags plus a sample it passed
+  etude judge <session> --init               add a judge (judge/judge.ts, judge/judge.md): it rates outputs before you do
+  etude judge <session> --eval [--limit 30]  rerun the judge on outputs you rated, and report agreement
+  etude rules <session>                      rule upkeep: duplicate ids, rules without a source, rules similar enough to merge
   etude serve <session> [--port 4477] [--detach]
                                              review feed (next free port if taken; prints the URL).
                                              --detach starts it in the background and returns; reuses a running one
@@ -31,8 +40,9 @@ A session is a name (stored in <project>/.etude/<name>) or a path.
   etude digest <session> [--round N]
   etude check <session> [--all]              rerun accepted and open items at the current program, without a round
                                              (--all: every accepted item, also for model-calling programs)
-  etude status <session>
+  etude status <session>                     progress, whether the stop rule is met, judge trust, and spend
   etude export <session> [--out goldens.json]  accepted pairs as [{ id, input, output }], for tests or evals
+  etude export <session> --eval [--out dir]  an eval suite: cases, rules, judge, and eval.ts that fails when outputs got worse
 
 notes.json: { "summary": "what changed this round", "items": { "<inputId>": "response to its feedback" } }
 `;
@@ -68,6 +78,11 @@ const { values, positionals } = parseArgs({
     timeout: { type: "string" },
     port: { type: "string" },
     round: { type: "string" },
+    screen: { type: "string" },
+    untrusted: { type: "boolean" },
+    init: { type: "boolean" },
+    eval: { type: "boolean" },
+    limit: { type: "string" },
   },
 });
 
@@ -168,6 +183,10 @@ async function main() {
       return console.log(`Goal: ${goal}`);
     }
     case "export": {
+      if (values.eval) {
+        const r = exportEval(session, values.out ?? session.path("eval"));
+        return console.log(`Wrote an eval with ${r.cases} case(s)${r.judge ? " and the judge" : " (no judge: changed outputs fail)"} to ${r.out}\nRun it: node ${relative(process.cwd(), resolve(r.out, "eval.ts")) || "eval.ts"}`);
+      }
       const pairs = session.goldens().map((g) => {
         const input = session.input(g.inputId);
         return { id: g.inputId, title: input.title, input: input.data, output: g.outputFile ? readJson(session.path(g.outputFile)) : undefined };
@@ -192,6 +211,8 @@ async function main() {
         notes,
         allowUnsubmitted: values.force,
         recheck: values.recheck === "all" ? Infinity : count("recheck", values.recheck, 0),
+        screen: count("screen", values.screen),
+        untrusted: values.untrusted,
       });
       const kinds = (k: string) => round.items.filter((i) => i.kind === k).length;
       const errors = round.items.flatMap((i) => i.candidates.filter((c) => c.error).map((c) => `  ${i.inputId}.${c.id}: ${c.error}`));
@@ -199,6 +220,18 @@ async function main() {
       if (errors.length) console.log(`Errors:\n${errors.join("\n")}`);
       if (errors.some((e) => /Operation not permitted|EPERM|sandbox/i.test(e)))
         console.log("The program looks blocked by a sandbox (its model calls need network and their own config). Rerun `etude next` outside the sandbox (with escalated permissions), or ask the person to run it.");
+      if (round.judgedSame?.length) console.log(`${round.judgedSame.length} changed recheck(s) passed by the judge against the accepted output, hidden.`);
+      if (round.screened?.length) console.log(`Screened: the judge passed ${round.screened.length} new input(s) without a human look; ${kinds("fresh")} shown (flagged, plus an audit sample).`);
+      const judged = round.items.filter((i) => i.judgment);
+      if (judged.length) {
+        const failedJ = judged.filter((i) => i.judgment!.error);
+        console.log(`Judge: ${judged.length - failedJ.length} judged${failedJ.length ? `, ${failedJ.length} failed (${failedJ[0]!.judgment!.error!.split("\n")[0]})` : ""}.`);
+      }
+      const spent = usageByRound(session).at(-1);
+      if (spent && (spent.program.calls || spent.judge.calls))
+        console.log(`Spend: program ${spent.program.calls} model call(s), ${money(spent.program.costUsd)}; judge ${spent.judge.calls}, ${money(spent.judge.costUsd)}.`);
+      const stop = stopStatus(session);
+      if (stop.done) console.log("Stop rule met: every condition in `etude status` holds. Tell the person the session can end here.");
       if (round.shortOfFresh)
         console.log(`Out of new inputs: this round has ${round.shortOfFresh} fewer than asked for. Write more inputs (etude add ${session.config.name} <file> --generated) and they join the next round.`);
       return;
@@ -252,17 +285,48 @@ async function main() {
       return console.log(digest(session, values.round ? Number(values.round) : undefined));
     case "check": {
       const result = await check(session, { all: values.all });
+      const verdict = (g: (typeof result.changedGoldens)[number]) => (g.judgment ? (g.judgment.error ? "  judge failed" : `  judge ${g.judgment.verdict} ${pct(g.judgment.confidence)}${g.judgment.verdict === "reject" && g.judgment.note ? `: ${g.judgment.note}` : ""}`) : "");
       console.log(result.goldens || result.deterministic
         ? `Artifact ${result.version}. Accepted: ${result.goldens}, changed: ${result.changedGoldens.length}${result.deterministic ? "" : " (model output varies run to run: judge each changed one against its accepted output)"}`
         : `Artifact ${result.version}. Non-deterministic: accepted outputs are rechecked by sample in each round, or all with --all.`);
       const describe = (delta: Record<string, string>) => (Object.keys(delta).length ? JSON.stringify(delta) : "output changed, metrics equal");
-      for (const g of result.changedGoldens) console.log(`  REGRESSION? ${g.id}: ${g.error ?? describe(g.delta)}  now ${g.render ?? "-"}  accepted ${g.accepted ?? "-"}`);
+      for (const g of result.changedGoldens) console.log(`  ${g.judgment?.verdict === "accept" ? "changed, judged ok" : "REGRESSION?"} ${g.id}: ${g.error ?? describe(g.delta)}${verdict(g)}  now ${g.render ?? "-"}  accepted ${g.accepted ?? "-"}`);
+      if (result.judged) console.log(`Judge: ${result.changedGoldens.filter((g) => g.judgment?.verdict === "accept").length} of ${result.changedGoldens.length} changed outputs judged as good as the accepted ones.`);
       for (const o of result.openItems) console.log(`  open ${o.id}: ${o.error ?? (o.changed ? describe(o.delta) : "UNCHANGED")}  ${o.render ?? ""}`);
       return;
     }
     case "status": {
       const stats = session.stats();
-      console.log(JSON.stringify({ goal: session.config.goal, artifact: session.config.artifact, ...stats }, null, 2));
+      const stop = stopStatus(session);
+      const judge = session.roundNumbers().map((n) => judgeRoundStats(session.round(n), session.feedback(n))).filter(Boolean);
+      console.log(JSON.stringify({ goal: session.config.goal, artifact: session.config.artifact, ...stats, stop, judgeRounds: judge, usage: usageByRound(session) }, null, 2));
+      console.log(`\n${stop.done ? "Done: the stop rule is met." : "Not done yet:"}`);
+      for (const c of stop.checks) console.log(`  ${c.met ? "✓" : "·"} ${c.label}: ${c.detail}`);
+      if (stop.judge) console.log(`  judge ${stop.judge.trusted ? "trusted" : `not trusted (${stop.judge.reasons.join("; ")})`}`);
+      return;
+    }
+    case "judge": {
+      if (values.init) {
+        const dir = initJudge(session);
+        return console.log(`Added a judge at ${dir}. Edit judge.ts (its prompt) and judge.md (its notes). It runs on every output from the next round on.`);
+      }
+      if (!hasJudge(session)) fail(`No judge yet. Add one: etude judge ${session.config.name} --init`);
+      if (values.eval) {
+        const r = await evalJudge(session, { limit: count("limit", values.limit) });
+        for (const row of r.rows)
+          if (row.error) console.log(`  error ${row.id} (r${row.round}): ${row.error.split("\n")[0]}`);
+          else if (row.judge !== row.person) console.log(`  DISAGREE ${row.id} (r${row.round}): you ${row.person}, judge ${row.judge} ${pct(row.confidence)}${row.judgeNote ? `: ${row.judgeNote}` : ""}${row.personNote ? `\n      you said: ${row.personNote}` : ""}`);
+        return console.log(`Judge ${r.version}: agreed on ${r.agreed} of ${r.compared} rated outputs (${pct(r.agreement)}). Spend ${money(r.costUsd)}.`);
+      }
+      return console.log(USAGE);
+    }
+    case "rules": {
+      const r = lintRules(session.rules);
+      console.log(`${r.count} rules.`);
+      for (const d of r.duplicateIds) console.log(`  duplicate id ${d.id} on lines ${d.lines.join(", ")}`);
+      for (const u of r.unsourced) console.log(`  no source (line ${u.line}): ${u.text.slice(0, 100)}`);
+      for (const p of r.similar) console.log(`  similar (${pct(p.score)}): line ${p.a.line} "${p.a.text.slice(0, 70)}" / line ${p.b.line} "${p.b.text.slice(0, 70)}"`);
+      if (!r.duplicateIds.length && !r.unsourced.length && !r.similar.length) console.log("  Nothing to merge or source.");
       return;
     }
     default:

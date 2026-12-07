@@ -35,6 +35,17 @@
 
   const send = (msg) => parent.postMessage(msg, "*");
 
+  /** The smallest element whose text contains the quote (a judge comment names text, not an element). */
+  function byText(quote) {
+    const want = quote.replace(/\s+/g, " ").trim();
+    let best = null;
+    for (const el of document.body.querySelectorAll("*")) {
+      if (el.closest("script, style") || !el.textContent.replace(/\s+/g, " ").includes(want)) continue;
+      if (!best || best.contains(el)) best = el;
+    }
+    return best;
+  }
+
   /** A selector that finds this element again: an id, a test id, or a short class/nth path. */
   function selectorOf(el) {
     if (el.id && document.querySelectorAll(`#${CSS.escape(el.id)}`).length === 1) return `#${CSS.escape(el.id)}`;
@@ -107,7 +118,7 @@
       }
     if (mode === "review" && hovered) out.push(div("box hover", hovered.getBoundingClientRect()));
     for (const p of pins) {
-      const el = p.selector && query(p.selector)[0];
+      const el = (p.selector && query(p.selector)[0]) || (p.quote && byText(p.quote));
       if (!el) continue;
       const r = el.getBoundingClientRect();
       if (!visible(r)) continue;
