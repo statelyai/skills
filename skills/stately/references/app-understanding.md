@@ -92,7 +92,8 @@ and saves it in the local project. Preserve the original until reconciliation.
 
 ## Repository instruction
 
-Add this to the app repository's AGENTS.md or CLAUDE.md, naming the linked project:
+Offer this snippet for the app repository's AGENTS.md or CLAUDE.md, naming the
+linked project, and add it only when the user agrees:
 
 > Before completing a user-visible change, read and update the affected Stately
 > features, entry points and source citations. Update stories/acceptance criteria
@@ -109,11 +110,14 @@ This is an instruction for future coding tasks. It installs no background watche
 For automatic merge-triggered drafts, use the hosted project's **Automatic updates
 from GitHub** setup when available. A project owner/admin installs the existing
 Stately GitHub App on selected repositories and creates pairing instructions.
-Merge the supplied projectId and maintenance.connectionCode into statelyai.json,
-preserving other settings, and commit to the default branch. The one-time challenge
-expires after 24 hours; it is not an API credential. After pairing, remove the code
-and retain maintenance: {}. Never provision a project-edit key or AI secret for
-this managed workflow. The CLI preserves pairing settings during config rewrites.
+Add the supplied projectId and an empty `maintenance: {}` to statelyai.json,
+preserving other settings. Do not ask for, read, or write the one-time
+maintenance.connectionCode: tell the user to paste it into
+`maintenance.connectionCode` and commit the file to the default branch
+themselves. The challenge expires after 24 hours. After pairing, the user
+removes the code and keeps `maintenance: {}`. Never provision a project-edit
+key or AI secret for this managed workflow. The CLI preserves pairing settings
+during config rewrites.
 
 The service produces separate generated drafts with cited source and coverage
 gaps. The Features page shows saved/proposed text and lets the user accept or reject
