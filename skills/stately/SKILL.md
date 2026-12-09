@@ -19,6 +19,7 @@ Common requests and their workflows:
 | "make these flags explicit" or "turn this into a state machine" | [Make a machine explicit](#make-a-machine-explicit)               |
 | "check my fix" or "does this change fix the bug"                | [Check a fix](#check-a-fix)                                       |
 | "review this PR for state bugs"                                 | [Review a change for state bugs](#review-a-change-for-state-bugs) |
+| "set up Stately in this project"                                | [Set up a project](#set-up-a-project)                             |
 
 Rules that apply everywhere: preserve the application's framework and test
 runner. Finding, checking, and reviewing never require XState or pstack and
@@ -468,6 +469,17 @@ change introduces or makes reachable, each with its state, event, numbered
 `path:line` sequence, acting line, consequence, and a test sketch, plus a
 Stately bug path diagram for the most consequential ones. Ask before posting
 review comments.
+
+## Set up a project
+
+Run `npx statelyai init --yes` from the project folder. It writes or updates
+`statelyai.json` include globs from the machines it finds, sets
+`hooks.afterSync` from the detected formatter, adds the
+`@statelyai/eslint-plugin` recommended config to standard flat ESLint configs
+and `package.json`, and adds `.statelyai/` to `.gitignore`. It is safe to rerun: it only proposes what is
+new. Then do each item it prints under "Left to do", such as installing
+packages or adding the rule to a legacy or workspace-shared ESLint config, and
+rerun init to confirm nothing is left. Do not repeat what it already did.
 
 ## Pairing and imports
 
