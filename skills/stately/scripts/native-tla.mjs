@@ -51,7 +51,13 @@ const MODULE_NAMES = new Set([
 // Bound names the module uses internally (LET chains, quantifiers); user variables are renamed away from them.
 const isInternal = (name) => MODULE_NAMES.has(name) || /^[cqr][0-9]+$/.test(name) || /^(Sel_|Act_|Entry_|Exit_|Payloads_|E_|N[0-9])/.test(name);
 
-const str = (value) => `"${String(value).replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+const str = (value) => `"${String(value)
+  .replace(/\\/g, '\\\\')
+  .replace(/"/g, '\\"')
+  .replace(/\n/g, '\\n')
+  .replace(/\t/g, '\\t')
+  .replace(/\r/g, '\\r')
+  .replace(/\f/g, '\\f')}"`;
 const set = (items) => (items.length ? `{${items.join(', ')}}` : '{}');
 const strSet = (items) => set(items.map(str));
 const identifier = (name) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(name) && !/^[0-9_]/.test(name) && !RESERVED.has(name) && !/^(WF_|SF_)/.test(name);
