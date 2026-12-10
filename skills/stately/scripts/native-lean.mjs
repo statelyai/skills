@@ -363,28 +363,45 @@ export function exportNativeLean({ model: modelInput, rules: rulesInput, module 
   const entryNodes = shape.docOrder.filter((node) => node.entry.length);
   for (const node of exitNodes) ctxFn(`exit_${fnName.get(node.id)}`, chain(actionBlocks(node.exit, `exit of ${node.id}`, nodeScope)));
   for (const node of entryNodes) ctxFn(`entry_${fnName.get(node.id)}`, chain(actionBlocks(node.entry, `entry of ${node.id}`, nodeScope)));
-  // Only edges that assign; XState replaces the context with each one's result.
+  // Only edges that assign; XState merges each one's result as a shallow patch of the
+  // variables it assigns.
   const actionEdges = [];
+  const assigned = new Map();
   for (const info of shape.edges) {
     const blocks = actionBlocks(info.edge.actions, `edge ${info.edge.id}`, scopeFor(info.edge));
     if (!blocks.length) continue;
     actionEdges.push(info);
+    const variables = new Set();
+    for (const action of info.edge.actions) for (const [variable] of rules.actions[action?.resolvedType ?? action?.type] ?? []) variables.add(name(variable));
+    assigned.set(info.index, [...variables]);
     ctxFn(`act_${info.index}`, chain(blocks));
   }
+  // XState selects a microstep's transitions in state order (active leaves in document
+  // order, each walking up to its first enabled handler), so merge them in source document
+  // order, not edge order: an XGraph can list edges in any order, and when two regions
+  // assign the same variable the later one wins.
+  actionEdges.sort((a, b) => shape.order.get(a.edge.sourceId) - shape.order.get(b.edge.sourceId) || a.index - b.index);
   // `from` is the context each action reads: the running one for entry and exit actions,
-  // the one from before the microstep (c0) for transition actions.
-  const setChain = (fn, setName, items, { params = 'c', from = (input) => input } = {}) => {
+  // the one from before the microstep (c0) for transition actions. `apply` turns the
+  // action's result into the next context (a merge of the assigned variables for edges).
+  const setChain = (fn, setName, items, { params = 'c', from = (input) => input, apply = (result) => result } = {}) => {
     emit(`def ${fn} (${setName} pre : Nat) (${params} : Ctx) (ev : Ev) : Ctx :=`);
     if (!items.length) return emit('  c', '');
-    items.forEach(([bit, call], i) => {
+    items.forEach(([bit, call, key], i) => {
       const input = i === 0 ? 'c' : `c${i}`;
-      emit(`  let c${i + 1} := (if (${setName} &&& ${bit}) != 0 then ${call} pre ${from(input)} ev else ${input})`);
+      emit(`  let c${i + 1} := (if (${setName} &&& ${bit}) != 0 then ${apply(`${call} pre ${from(input)} ev`, input, key)} else ${input})`);
     });
     emit(`  c${items.length}`, '');
   };
   setChain('exitChain', 'exited', exitNodes.map((node) => [mask([node.id]), `exit_${fnName.get(node.id)}`]));
   setChain('entryChain', 'entered', entryNodes.map((node) => [mask([node.id]), `entry_${fnName.get(node.id)}`]));
-  setChain('actChain', 'S', actionEdges.map((info) => [edgeBit(info), `act_${info.index}`]), { params: 'c0 c', from: () => 'c0' });
+  setChain('actChain', 'S', actionEdges.map((info) => [edgeBit(info), `act_${info.index}`, info.index]), {
+    params: 'c0 c',
+    from: () => 'c0',
+    // Each selected edge reads c0, and only the variables it assigns are merged over the
+    // running context, so exit actions and other regions keep the variables it leaves alone.
+    apply: (result, input, index) => `(let r := ${result}; { ${input} with ${assigned.get(index).map((field) => `${field} := r.${field}`).join(', ')} })`,
+  });
   emit(`def assignEdges : Nat := ${actionEdges.reduce((acc, info) => acc | (1n << BigInt(info.index)), 0n)}`, '');
 
   // --- per-edge static sets ------------------------------------------------------------

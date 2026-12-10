@@ -841,7 +841,9 @@ class Engine {
       return askAssumption(`${name}: ${error.message}`);
     }
   }
-  applyActions(actions, context, event, ownerId) {
+  // patch, when given, collects every variable an assignment wrote, so a transition can
+  // return only those: XState merges a transition's context as a shallow patch.
+  applyActions(actions, context, event, ownerId, patch) {
     let next = context;
     for (const action of actions) {
       const name = action?.resolvedType ?? action?.type;
@@ -859,6 +861,7 @@ class Engine {
       for (const [variable, expression] of assignments) {
         try {
           updated[variable] = evaluate(expression, this.scope(this.current, next, event));
+          if (patch) patch[variable] = updated[variable];
         } catch (error) {
           if (!(error instanceof Unresolved)) throw error;
           this.diagnostics.unresolvedActions.add(`${name}: ${error.message}`);
@@ -879,8 +882,14 @@ class Engine {
       ...base,
       to: ({ context, event }) => {
         if (edge.guard && !this.guardHolds(edge, context, event)) return undefined;
-        const next = edge.actions.length ? this.applyActions(edge.actions, context, event, edge.id) : context;
-        return { ...base, ...(next !== context ? { context: next } : {}) };
+        // XState evaluates the transition with the context from before the step and merges
+        // the result after the exit actions, so return only the assigned variables: the full
+        // context would write back stale values over exit actions and other regions' updates.
+        // A variable stays in the patch even when its value is unchanged, so it still wins
+        // over an exit action that assigns it.
+        const patch = {};
+        const next = edge.actions.length ? this.applyActions(edge.actions, context, event, edge.id, patch) : context;
+        return { ...base, ...(next !== context ? { context: patch } : {}) };
       },
     };
   }

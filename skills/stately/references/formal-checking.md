@@ -306,8 +306,9 @@ assignments, entry and exit actions, payload fields, and `in()` translate from
 the rules expression grammar, together with the inline guards and assignments the
 native checker reads from the model. Each microstep follows XState v6: exit
 actions run first, then each selected transition's assignments, which read the
-context from before the microstep and replace the context in document order,
-then entry actions. State completion events queue in entry order and have type
+context from before the microstep and merge the variables they assign over the
+context in document order (XState context updates are shallow patches), then
+entry actions. State completion events queue in entry order and have type
 `xstate.done.state`. An unhandled event still runs eventless transitions, whose
 `in()` checks read the current configuration. Rule kinds map as follows:
 

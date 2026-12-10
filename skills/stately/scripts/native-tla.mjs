@@ -509,20 +509,32 @@ export function exportNativeTla({ model: modelInput, rules: rulesInput, module =
   const nodeName = new Map(shape.docOrder.map((node, index) => [node.id, `N${index}`]));
   for (const node of exitNodes) emit(`Exit_${nodeName.get(node.id)}(pre, c, ev) == ${chain(actionBlocks(node.exit, `exit of ${node.id}`, nodeScope))}`);
   for (const node of entryNodes) emit(`Entry_${nodeName.get(node.id)}(pre, c, ev) == ${chain(actionBlocks(node.entry, `entry of ${node.id}`, nodeScope))}`);
-  // Only edges that assign; XState replaces the context with each one's result.
+  // Only edges that assign; XState merges each one's result as a shallow patch of the
+  // variables it assigns.
   const actionEdges = [];
+  const assigned = new Map();
   for (const info of shape.edges) {
     const blocks = actionBlocks(info.edge.actions, `edge ${info.edge.id}`, scopeFor(info.edge));
     if (!blocks.length) continue;
     actionEdges.push(info);
+    const variables = new Set();
+    for (const action of info.edge.actions) for (const [variable] of rules.actions[action?.resolvedType ?? action?.type] ?? []) variables.add(varName.get(variable));
+    assigned.set(info.index, [...variables]);
     emit(`Act_${info.index}(pre, c, ev) == ${chain(blocks)}`);
   }
+  // XState selects a microstep's transitions in state order (active leaves in document
+  // order, each walking up to its first enabled handler), so merge them in source document
+  // order, not edge order: an XGraph can list edges in any order, and when two regions
+  // assign the same variable the later one wins.
+  actionEdges.sort((a, b) => shape.order.get(a.edge.sourceId) - shape.order.get(b.edge.sourceId) || a.index - b.index);
+  const patch = (info) => `[@C@ EXCEPT ${assigned.get(info.index).map((name) => `!.${name} = Act_${info.index}(pre, c0, ev).${name}`).join(', ')}]`;
   emit(
     `ExitChain(exited, pre, c, ev) == ${exitNodes.length ? chain(exitNodes.map((node) => `IF ${str(node.id)} \\in exited THEN Exit_${nodeName.get(node.id)}(pre, @C@, ev) ELSE @C@`)) : 'c'}`,
     `EntryChain(entered, pre, c, ev) == ${entryNodes.length ? chain(entryNodes.map((node) => `IF ${str(node.id)} \\in entered THEN Entry_${nodeName.get(node.id)}(pre, @C@, ev) ELSE @C@`)) : 'c'}`,
     // Each selected edge's assignments read the context from before the microstep (c0);
-    // its result replaces the context after the exit actions, in edge order.
-    `ActChain(S, pre, c0, c, ev) == ${actionEdges.length ? chain(actionEdges.map((info) => `IF ${info.index} \\in S THEN Act_${info.index}(pre, c0, ev) ELSE @C@`)) : 'c'}`,
+    // the variables it assigns are merged over the context after the exit actions, in
+    // edge order, so exit actions and other regions keep the variables it leaves alone.
+    `ActChain(S, pre, c0, c, ev) == ${actionEdges.length ? chain(actionEdges.map((info) => `IF ${info.index} \\in S THEN ${patch(info)} ELSE @C@`)) : 'c'}`,
     `AssignEdges == ${set(actionEdges.map((info) => String(info.index)))}`,
     '',
   );
