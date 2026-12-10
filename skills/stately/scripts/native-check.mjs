@@ -213,12 +213,39 @@ export function evaluate(ast, scope) {
 // Model normalization. Both inputs become one tree:
 //   node { id, key, path, parentId, type: 'compound'|'parallel'|'atomic'|'final',
 //          initialId, children[], entry[], exit[] }
-//   edge { id, sourceId, targetIds[], eventType, guard, actions[], internal, order }
+//   edge { id, sourceId, targetIds[], eventType, engineEventType, engineMatches,
+//          authoredMatches, guard, actions[], internal, order }
 // ---------------------------------------------------------------------------
 
 // Editor XGraphs name state completion `@statelyai.state.done.<node id>` (legacy
 // `@stately.`); the checker and exporter use the XState event type.
 const canonicalEventType = (eventType) => eventType.replace(/^@stately(?:ai)?\.state\.done\./, 'xstate.done.state.');
+
+// XState v5 lifecycle event types carried their identity in the event name
+// (`xstate.after.<delay>.<state>`); v6 uses one category type plus payload
+// `matches`. The checker still reports the v5-shaped name because that is how
+// editor graphs label these edges, but the XState engine boundary needs the v6
+// pair. A suffixless graph edge still matches the delay without a state id.
+// State completion is not here: stateConfig emits the owning state's exact
+// completion edge as structural onDone and rejects a mismatched one.
+const lifecycleEventParts = (eventType, sourceId) => {
+  if (eventType.startsWith('xstate.after.')) {
+    const suffix = eventType.slice('xstate.after.'.length);
+    const stateSuffix = `.${sourceId}`;
+    const hasStateId = suffix.endsWith(stateSuffix);
+    const delayKey = hasStateId ? suffix.slice(0, -stateSuffix.length) : suffix;
+    return {
+      type: 'xstate.after',
+      matches: {
+        delay: Number.isNaN(Number(delayKey)) ? delayKey : Number(delayKey),
+        ...(hasStateId ? { stateId: sourceId } : {}),
+      },
+    };
+  }
+  const actor = /^xstate\.(done|error)\.actor\.(.+)$/.exec(eventType);
+  if (actor) return { type: `xstate.${actor[1]}.actor`, matches: { actorId: actor[2] } };
+  return null;
+};
 
 // Built-in actions that enqueue an event change the macrostep; neither engine models them.
 const EVENT_QUEUE_ACTIONS = new Set(['xstate.raise', 'raise']);
@@ -264,6 +291,7 @@ function normalizeXGraph(graph) {
         ? []
         : [edge.targetId, ...(edge.data?.additionalTargetIds ?? [])].filter(Boolean),
     eventType: canonicalEventType(edge.data?.eventType ?? ''),
+    authoredMatches: record(edge.data?.matches) ? edge.data.matches : null,
     guard: edge.data?.guard ?? null,
     actions: actions(edge.data?.actions, `edge ${edge.id}`),
     reenter: edge.data?.transitionType === 'reenter',
@@ -308,6 +336,7 @@ function normalizeXStateConfig(config) {
           sourceId: id,
           targetIds: targets.map((target) => resolveTarget(target, id, parentId)),
           eventType,
+          authoredMatches: record(transition.matches) ? transition.matches : null,
           guard:
             transition.guard == null
               ? null
@@ -322,11 +351,12 @@ function normalizeXStateConfig(config) {
     };
     for (const [eventType, value] of Object.entries(state.on ?? {})) addEdges(eventType, value);
     if (state.always) addEdges('', state.always);
-    for (const [delay, value] of Object.entries(state.after ?? {})) addEdges(`xstate.after.${delay}`, value);
+    for (const [delay, value] of Object.entries(state.after ?? {})) addEdges(`xstate.after.${delay}.${id}`, value);
     if (state.onDone) addEdges(`xstate.done.state.${id}`, state.onDone);
-    for (const invoke of [].concat(state.invoke ?? [])) {
-      if (invoke.onDone) addEdges(`xstate.done.actor.${invoke.id ?? invoke.src ?? 'actor'}`, invoke.onDone);
-      if (invoke.onError) addEdges(`xstate.error.actor.${invoke.id ?? invoke.src ?? 'actor'}`, invoke.onError);
+    for (const [invokeIndex, invoke] of [].concat(state.invoke ?? []).entries()) {
+      const actorId = invoke.id ?? `${id}:${invokeIndex}`;
+      if (invoke.onDone) addEdges(`xstate.done.actor.${actorId}`, invoke.onDone);
+      if (invoke.onError) addEdges(`xstate.error.actor.${actorId}`, invoke.onError);
     }
   };
   const resolveTarget = (target, sourceId, parentId) => {
@@ -394,6 +424,9 @@ function finishTree(nodes, edges, initialContext = {}, implementations = {}) {
       if (!nodes.has(target)) fail(`edge ${edge.id} has unknown target ${target}`);
     if (edge.eventType === '' || edge.eventType === 'xstate.always' || edge.eventType === 'always')
       edge.eventType = '';
+    const lifecycle = lifecycleEventParts(edge.eventType, edge.sourceId);
+    edge.engineEventType = lifecycle?.type ?? edge.eventType;
+    edge.engineMatches = lifecycle?.matches ?? null;
   }
   const outgoing = new Map();
   for (const edge of [...edges].sort((a, b) => a.order - b.order))
@@ -876,7 +909,13 @@ class Engine {
   }
   transitionConfig(edge) {
     const target = edge.targetIds.length ? edge.targetIds.map((id) => `#${this.xid.get(id)}`) : undefined;
-    const base = { ...(target ? { target } : {}), reenter: edge.reenter, meta: { edgeId: edge.id } };
+    const matches = { ...(edge.authoredMatches ?? {}), ...(edge.engineMatches ?? {}) };
+    const base = {
+      ...(target ? { target } : {}),
+      reenter: edge.reenter,
+      meta: { edgeId: edge.id },
+      ...(Object.keys(matches).length ? { matches } : {}),
+    };
     if (!edge.guard && !edge.actions.length) return base;
     return {
       ...base,
@@ -916,7 +955,7 @@ class Engine {
       if (edge.eventType === '') (config.always ??= []).push(transition);
       else if (edge.eventType === `xstate.done.state.${node.id}`) (config.onDone ??= []).push(transition);
       else if (edge.eventType.startsWith('xstate.done.state.')) fail(`edge ${edge.id}: a state done event must be handled on that state`);
-      else (on[edge.eventType] ??= []).push(transition);
+      else (on[edge.engineEventType] ??= []).push(transition);
     }
     if (Object.keys(on).length) config.on = on;
     return config;
@@ -975,7 +1014,13 @@ class Engine {
     caseSplit((assume) => {
       this.current = state.configuration;
       this.collector = { unresolved: false, unknownContext: false, wanted: new Set() };
-      const event = { type: eventType, ...(payload ?? {}), ...(Object.keys(assume).length ? { '@assume': assume } : {}) };
+      const lifecycleEdge = this.model.edges.find((edge) => edge.eventType === eventType && edge.engineMatches);
+      const event = {
+        type: lifecycleEdge?.engineEventType ?? eventType,
+        ...(payload ?? {}),
+        ...(lifecycleEdge?.engineMatches ?? {}),
+        ...(Object.keys(assume).length ? { '@assume': assume } : {}),
+      };
       let microsteps;
       try {
         microsteps = this.xstate.getMicrosteps(this.machine, state.snapshot, event);
@@ -987,7 +1032,7 @@ class Engine {
       if (this.collector.wanted.size) return this.collector.wanted;
       const snapshot = microsteps.at(-1)?.[0] ?? state.snapshot;
       const edgeIds = microsteps.flatMap(([, , transitions]) => transitions.map((t) => t.meta?.edgeId).filter(Boolean));
-      if (!edgeIds.length && snapshot === state.snapshot) {
+      if (!edgeIds.length) {
         // Unhandled. Conformance keeps it so a trace can assert the event was ignored.
         if (keepIgnored)
           results.push({ snapshot, configuration: state.configuration, context: state.context, edgeIds, unresolved: this.collector.unresolved, unknownContext: this.collector.unknownContext, assume, ignored: true });
@@ -1146,6 +1191,39 @@ export function prepare({ model: modelInput, rules: rulesInput, xstate, limits }
   return { model, rules, diagnostics, engine, stateReferences, initialContexts, project, extracted };
 }
 
+// Exact `matches` values are finite payload witnesses when the rules file does
+// not declare payloads for that event. Keep a payload-less event too: it is the
+// default event shape and exercises fallback/unmatched behavior.
+const matcherPayloads = (model, eventType) => {
+  const payloads = [];
+  const seen = new Set();
+  // XState compares matcher values with Object.is, so object and function values
+  // dedupe by identity rather than by structure.
+  const objectIds = new WeakMap();
+  let nextObjectId = 0;
+  const exactKey = (value) => {
+    if ((typeof value === 'object' && value !== null) || typeof value === 'function') {
+      if (!objectIds.has(value)) objectIds.set(value, ++nextObjectId);
+      return `ref:${objectIds.get(value)}`;
+    }
+    if (typeof value === 'number' && Number.isNaN(value)) return 'number:NaN';
+    if (Object.is(value, -0)) return 'number:-0';
+    return `${typeof value}:${String(value)}`;
+  };
+  const patternKey = (pattern) =>
+    JSON.stringify(Object.keys(pattern)
+      .sort()
+      .map((key) => [key, exactKey(pattern[key])]));
+  for (const edge of model.edges) {
+    if (edge.eventType !== eventType || !edge.authoredMatches || !Object.keys(edge.authoredMatches).length) continue;
+    const key = patternKey(edge.authoredMatches);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    payloads.push(edge.authoredMatches);
+  }
+  return payloads;
+};
+
 // `clock` lets tests drive the time limits deterministically.
 export function check({ model: modelInput, rules: suppliedRules, modelContent, rulesContent, modelPath = 'model.json', rulesPath = 'rules.json', xstate, limits, clock = () => performance.now() }) {
   const started = clock();
@@ -1209,6 +1287,7 @@ export function check({ model: modelInput, rules: suppliedRules, modelContent, r
     if (!complete) break;
   }
   const eventAlphabet = model.events;
+  const inferredPayloads = new Map(eventAlphabet.map((event) => [event, matcherPayloads(model, event)]));
   const timedOut = () => rules.bounds.timeoutMs && clock() - started > rules.bounds.timeoutMs;
   // Unresolved guards in many parallel regions split one step 2^n ways, so each step gets
   // its own replay budget and the deadline is checked on every replay.
@@ -1245,7 +1324,7 @@ export function check({ model: modelInput, rules: suppliedRules, modelContent, r
     }
     const stepKeys = new Set();
     for (const event of eventAlphabet) {
-      const payloads = rules.events[event] ?? [undefined];
+      const payloads = rules.events[event] ?? [undefined, ...inferredPayloads.get(event)];
       for (const payload of payloads) {
         stepReplays = 0;
         for (const result of engine.step(state, event, payload, { canReplay: canStepReplay })) {
@@ -1625,6 +1704,7 @@ function modelToXGraph(modelInput, model) {
     data: {
       eventType: edge.eventType || 'xstate.always',
       ...(edge.targetIds.length > 1 ? { additionalTargetIds: edge.targetIds.slice(1) } : {}),
+      ...(edge.authoredMatches ? { matches: edge.authoredMatches } : {}),
       ...(edge.guard ? { guard: edge.guard } : {}),
       ...(edge.actions.length ? { actions: edge.actions } : {}),
       ...(edge.targetIds.length ? {} : { transitionType: 'targetless' }),

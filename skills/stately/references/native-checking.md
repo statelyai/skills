@@ -70,7 +70,9 @@ assignment in the rules file.
 - Context is bounded. Each context variable used by a rule, guard, or action
   has a finite domain in the rules file.
 - Event payloads are finite lists in the rules file. Guards and actions read
-  them as `event.field`.
+  them as `event.field`. When an event has no declared payloads, exact
+  transition `matches` objects are used as payload witnesses in addition to a
+  payload-less event.
 
 ## Rules file
 
