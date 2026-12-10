@@ -17,6 +17,7 @@ const readText = async (path) =>
 const writeJson = (path, value) =>
   writeFile(path, `${JSON.stringify(value, null, 2)}\n`, { flag: 'wx' });
 const usage = `Usage:
+  stately-check.mjs check-source FILE.ts [FILE ...] [--rules RULES.json] [--offline] [--json] (machines in source: v6 syntax, dead ends, unreachable states, FILE.rules.json rules; exit 1 on a problem)
   stately-check.mjs check MODEL.json --rules RULES.json [--scope FILE] [--out DIR] [--source FILE] [--offline] [--share-documents] [--compact] [--json]
   stately-check.mjs check SPEC.tla [--config FILE] [--view FILE] [--out DIR] [--source FILE] [--scope FILE] [--manifest FILE] [--timeout SECONDS] [--offline] [--share-documents] [--compact] [--json] (TLA+, opt-in)
   stately-check.mjs conform MODEL.json --rules RULES.json --trace TRACE.jsonl [--trace ...] [--out DIR] [--max-frontier N] [--offline] [--json] (exit 1 when a trace diverges)
@@ -264,6 +265,34 @@ export async function main(args) {
       attachReport(graph, checkReport(result, graph, { recheck })),
     );
     return;
+  }
+  if (command === 'check-source') {
+    const { values, positionals } = parseArgs({
+      args: paths,
+      allowPositionals: true,
+      options: {
+        rules: { type: 'string' },
+        offline: { type: 'boolean' },
+        json: { type: 'boolean' },
+      },
+    });
+    if (!positionals.length) throw usageError();
+    const { checkSourceFile, formatSourceReport } = await import('./source-check.mjs');
+    const reports = [];
+    for (const file of positionals)
+      reports.push(
+        await checkSourceFile(file, {
+          rules: values.rules,
+          offline: values.offline,
+          progress: (line) => console.error(line),
+        }),
+      );
+    console.log(
+      values.json
+        ? JSON.stringify({ ok: true, reports }, null, 2)
+        : formatSourceReport(reports) || 'No statically readable XState machine in the given files.',
+    );
+    return { exit: reports.some((report) => report.problems) ? 1 : 0 };
   }
   if (command === 'export') {
     const { values, positionals } = parseArgs({

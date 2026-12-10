@@ -499,6 +499,61 @@ export async function ensureXState({
   };
 }
 
+export const TYPESCRIPT_VERSION = '5.9.3';
+export const TYPESCRIPT_SHA256 =
+  '3ae902c92cc44dace175c0e69e13a4b0899f6983c6121d76b9ab8dd5795e7675';
+
+/**
+ * TypeScript's single-file compiler for reading machine source without
+ * executing it, used when the project has no TypeScript of its own. A
+ * checksum-verified copy in the Stately cache; returns the file to `require()`.
+ */
+export async function ensureTypeScript({
+  offline = false,
+  signal,
+  cache = toolchainCache(),
+  progress = () => {},
+  sources,
+} = {}) {
+  cache = resolve(cache);
+  const directory = join(cache, `typescript-${TYPESCRIPT_VERSION}`);
+  const file = join(directory, 'typescript.js');
+  if ((await exists(file)) && (await digest(file)) === TYPESCRIPT_SHA256)
+    return { file, version: TYPESCRIPT_VERSION };
+  if (offline)
+    throw Error(
+      `TypeScript ${TYPESCRIPT_VERSION} is not cached; run once without --offline.`,
+    );
+  await mkdir(directory, { recursive: true });
+  progress(`Downloading TypeScript ${TYPESCRIPT_VERSION} (9 MB) to read machine source ...`);
+  await rm(file, { force: true });
+  const stage = `${file}.${randomUUID()}.tmp`;
+  try {
+    await downloadPackageFile({
+      name: 'typescript',
+      version: TYPESCRIPT_VERSION,
+      path: 'lib/typescript.js',
+      file: stage,
+      sha256: TYPESCRIPT_SHA256,
+      limit: 20_000_000,
+      signal,
+      sources,
+      tarball: {},
+      progress,
+    });
+    try {
+      await rename(stage, file);
+    } catch (error) {
+      if (!(await exists(file)) || (await digest(file)) !== TYPESCRIPT_SHA256)
+        throw error;
+    }
+  } finally {
+    await rm(stage, { force: true });
+  }
+  progress('Ready');
+  return { file, version: TYPESCRIPT_VERSION };
+}
+
 /** Local, checksum-verified toolchain; no pstack or mise installation required. */
 export async function ensureToolchain({
   offline = false,

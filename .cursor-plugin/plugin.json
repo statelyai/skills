@@ -1,0 +1,28 @@
+{
+  "name": "stately",
+  "displayName": "Stately",
+  "version": "1.8.0",
+  "description": "Write XState v6 machines that are checked as you go: after each edit, Stately reads the machine, finds dead ends, unreachable states and broken rules, and tells the agent before the bug ships.",
+  "author": {
+    "name": "Stately",
+    "url": "https://stately.ai"
+  },
+  "homepage": "https://stately.ai",
+  "repository": "https://github.com/statelyai/skills",
+  "license": "MIT",
+  "keywords": [
+    "xstate",
+    "state-machines",
+    "statecharts",
+    "model-checking",
+    "developer-tools"
+  ],
+  "logo": "./assets/icon.png",
+  "skills": "./skills/",
+  "hooks": "./hooks/cursor-hooks.json",
+  "mcpServers": {
+    "stately": {
+      "url": "https://mcp.stately.ai/mcp"
+    }
+  }
+}

@@ -1,6 +1,6 @@
 ---
 name: stately
-description: Generate a diagram of a process or flow in Stately, model a flow as an interactive Stately statechart, check a protocol or flow against invariants with a bundled native statechart checker (TLA+ optional), find implicit state machines in application code, make them explicit as checked XState machines, check a fix, and review a diff or pull request for state bugs. Use for /stately, /statechart (check a TLA+ spec and draw it as a statechart), "find all of the implicit state machines in my app", "make these flags explicit", "check my fix", statechart or protocol analysis, safety/liveness/deadlock checks, counterexample replay, hidden-state discovery, state-bug review of a change, app behavior documentation, and visual behavior proposals in any framework.
+description: Write and edit XState machines (XState v6 by default) and check each one after every edit, generate a diagram of a process or flow in Stately, model a flow as an interactive Stately statechart, check a protocol or flow against invariants with a bundled native statechart checker (TLA+ optional), find implicit state machines in application code, make them explicit as checked XState machines, check a fix, and review a diff or pull request for state bugs. Use for /stately, /statechart (check a TLA+ spec and draw it as a statechart), "find all of the implicit state machines in my app", "make these flags explicit", "check my fix", statechart or protocol analysis, safety/liveness/deadlock checks, counterexample replay, hidden-state discovery, state-bug review of a change, app behavior documentation, and visual behavior proposals in any framework.
 ---
 
 # Stately
@@ -9,6 +9,7 @@ Common requests and their workflows:
 
 | Request                                                         | Section                                                           |
 | --------------------------------------------------------------- | ----------------------------------------------------------------- |
+| writing or editing any XState machine                           | [Write or edit a machine](#write-or-edit-a-machine)               |
 | "use Stately to generate a diagram of ..."                      | [Generate a diagram](#generate-a-diagram)                         |
 | "model this flow"                                               | [Model a flow](#model-a-flow)                                     |
 | "show me the happy path" or "play through this scenario"        | [Present scenarios](#present-scenarios)                           |
@@ -63,6 +64,55 @@ available, prefer a connection with `permissions.canEdit` for that project.
 If none can read it, stop the saved-model check and report the access failure.
 Check a separate source estimate only when requested, and label it as a
 different model.
+
+## Write or edit a machine
+
+Use XState v6 for new machines unless the project already depends on XState
+v5 (check the importing workspace's `package.json`). v6 is not v5 with new
+names: read `node_modules/xstate/docs/cheatsheet.md` (and
+`xstate-v5-to-v6.md` when converting) from the installed package before
+writing one. In v6:
+
+- Write an unconditional transition as an object:
+  `on: { GO: { target: 'done' } }`. Bare strings are invalid in `on`,
+  `after`, `always`, `onDone`, `onError` and choice branches;
+  `initial: 'idle'` stays a string.
+- Write a guarded transition or a context update as a transition function
+  that returns `{ target }`, `{ context }` (a shallow patch), both, or
+  `undefined` when the event is not handled. Action creators such as
+  `assign`, `raise` and `sendTo` are not exported; queue effects with the
+  function's `enq` argument.
+- Use `createFSM` from `xstate/fsm` for a flat machine with no hierarchy,
+  parallel regions or actors.
+- Give every state a way out (retry, cancel, reset) or mark it
+  `type: 'final'`.
+
+After every write or edit of a file that defines a machine, check it. The
+Stately plugin's after-edit hook does this automatically in Claude Code,
+Cursor and Codex (when hooks are enabled) and returns the result with the
+edit. Without the hook, run:
+
+```sh
+sh SKILL_DIR/scripts/stately-check check-source path/to/machine.ts
+```
+
+It reads each machine in the file without executing it and reports v6 syntax
+errors, imports v6 no longer exports, invalid targets, dead ends (a non-final
+state no event leaves) and unreachable states (whichever way each guard goes).
+When
+`machine.rules.json` (or `machine.<machineId>.rules.json`) sits beside the
+source, it also checks those rules with real guard and action expressions;
+the format is in [native-checking.md](references/native-checking.md#rules-file).
+When the user states a requirement ("never charge twice", "a locked door
+never opens"), write it as a rule in that file before writing the machine,
+then edit until every rule holds. Rules are not checked on machines whose
+transitions are functions, because their conditions and context updates are
+not read statically; cover those requirements with a test that sends the
+events and asserts the state. Fix each reported problem before moving on;
+a finding the user wants kept (a deliberate terminal state) becomes
+`type: 'final'`, not an ignored warning. Report the last check's outcome with
+the change. In hosts without a shell, call `check_machine` with the machine
+config and rules instead.
 
 ## Generate a diagram
 

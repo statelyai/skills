@@ -22,5 +22,12 @@
     }
   ],
   "icon": "./assets/icon.png",
-  "privacyPolicyUrl": "https://stately.ai/privacy"
+  "privacyPolicyUrl": "https://stately.ai/privacy",
+  "network": {
+    "hosts": [
+      "mcp.stately.ai",
+      "cdn.jsdelivr.net",
+      "registry.npmjs.org"
+    ]
+  }
 }

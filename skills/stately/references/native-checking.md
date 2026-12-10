@@ -262,6 +262,43 @@ A rules file, when passed, is used as is. The result binds only the model, and
 `inputs/rules.json` holds the rules built from it. Save rules with
 `save_stately_models` requirements; `rule: null` removes one.
 
+## Checking machine source
+
+`stately-check check-source FILE ...` checks the XState machines in
+application source without executing it, the same check the plugin's
+after-edit hook runs:
+
+```sh
+sh SKILL_DIR/scripts/stately-check check-source src/checkout.ts [--rules FILE] [--json]
+```
+
+- Machines are read statically from `createMachine`, `setup(...).createMachine`
+  and `createFSM` calls, parsed by TypeScript 5.9.3, downloaded once into the
+  Stately cache and checksum verified. No code from the project runs, including
+  its own `typescript` or `xstate` packages.
+- In an XState v6 project (by the nearest `package.json`), bare string
+  transitions are reported with their line and column.
+- Each machine is explored with every guard taken both ways and actions
+  dropped. A state that exploration never enters is reported unreachable; a
+  reachable non-final configuration with no outgoing transition is a dead end.
+  Delays and invoked actors' `onDone`/`onError` are events that may occur at
+  any time.
+- A rules file beside the source, `FILE.rules.json` for a file with one
+  machine or `FILE.<machineId>.rules.json`, is checked as in
+  [Rules file](#rules-file), with its own guard and action expressions.
+  `--rules` names one explicitly. Rules are reported `not-checked` when the
+  machine has transitions written as functions (the v6 form for guards and
+  context updates): their conditions and context patches are not read
+  statically.
+- In a v6 project, named imports that the installed `xstate` does not export
+  (`assign`, `raise`, `sendTo` and the other removed action creators) are
+  reported with their position.
+- Transitions computed at runtime (a target from a variable or event) turn
+  off unreachable-state findings for that file, since the reader cannot see
+  every target.
+
+The exit code is `1` when any problem is found and `0` otherwise.
+
 ## Hosted checking
 
 When the host cannot run commands, the `check_machine` MCP tool (hosted API

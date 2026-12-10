@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "hooks": {
+    "postToolUse": [
+      {
+        "matcher": "Write",
+        "command": "node ./hooks/check-after-edit.mjs",
+        "timeout": 60
+      }
+    ]
+  }
+}
