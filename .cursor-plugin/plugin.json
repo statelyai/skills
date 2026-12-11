@@ -1,7 +1,7 @@
 {
   "name": "stately",
   "displayName": "Stately",
-  "version": "1.10.0",
+  "version": "1.10.1",
   "description": "Write XState v6 machines that are checked as you go: after each edit, Stately reads the machine, finds dead ends, unreachable states and broken rules, and tells the agent before the bug ships.",
   "author": {
     "name": "Stately",
