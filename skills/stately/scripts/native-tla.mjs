@@ -435,8 +435,10 @@ export function exportNativeTla({ model: modelInput, rules: rulesInput, module =
     if (node.type === 'parallel') return node.children.length ? `(${node.children.map((child) => inFinalExpr(confExpr, child)).join(' /\\ ')})` : 'TRUE';
     return node.type === 'final' ? 'TRUE' : 'FALSE';
   };
+  // XState only checks completion on entering a final state, so regions with no final below never finish.
+  const canFinish = (node) => node.type === 'final' || node.type === 'compound' || (node.type === 'parallel' && node.children.some(canFinish));
   const rootFinals = model.root.children.filter((child) => child.type === 'final').map((child) => child.id);
-  emit(`Terminal(cf) == ${model.root.type === 'parallel' ? inFinalExpr('cf', model.root) : rootFinals.length ? `(cf \\subseteq ${strSet(rootFinals)})` : 'FALSE'}`, '');
+  emit(`Terminal(cf) == ${model.root.type === 'parallel' ? (canFinish(model.root) ? inFinalExpr('cf', model.root) : 'FALSE') : rootFinals.length ? `(cf \\subseteq ${strSet(rootFinals)})` : 'FALSE'}`, '');
 
   // --- expression operators ---------------------------------------------------
   emit(

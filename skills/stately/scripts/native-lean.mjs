@@ -311,12 +311,14 @@ export function exportNativeLean({ model: modelInput, rules: rulesInput, module 
     if (node.type === 'parallel') return node.children.length ? `(${node.children.map((child) => inFinalExpr(confExpr, child)).join(' && ')})` : 'true';
     return node.type === 'final' ? 'true' : 'false';
   };
+  // XState only checks completion on entering a final state, so regions with no final below never finish.
+  const canFinish = (node) => node.type === 'final' || node.type === 'compound' || (node.type === 'parallel' && node.children.some(canFinish));
   const rootFinals = model.root.children.filter((child) => child.type === 'final').map((child) => child.id);
   emit(
     '/-- The machine is done: XState stops it and runs every exit action. -/',
-    `def terminal (cf : Nat) : Bool := ${model.root.type === 'parallel' ? inFinalExpr('cf', model.root) : rootFinals.length ? `((cf &&& ${mask(rootFinals)}) == cf)` : 'false'}`,
-    '/-- Every active state is a final child of the root (the native no-dead-ends exemption). -/',
-    `def terminalFinal (cf : Nat) : Bool := ${rootFinals.length ? `((cf &&& ${mask(rootFinals)}) == cf)` : 'false'}`,
+    `def terminal (cf : Nat) : Bool := ${model.root.type === 'parallel' ? (canFinish(model.root) ? inFinalExpr('cf', model.root) : 'false') : rootFinals.length ? `((cf &&& ${mask(rootFinals)}) == cf)` : 'false'}`,
+    '/-- The machine is done (the native no-dead-ends exemption). -/',
+    'def terminalFinal (cf : Nat) : Bool := terminal cf',
     '',
   );
 

@@ -142,14 +142,20 @@ export function structuralFindings({ config, xstate, limits = STRUCTURAL_LIMITS 
       message: `State "${stateLabel(model, node.id)}" is unreachable: no sequence of events enters it from the initial state, whichever way each guard goes.`,
     });
   }
+  // XState's isInFinalState: a compound is done in a final child, a parallel
+  // state when every region is done. XState only checks it on entering a final
+  // state, so a done root has an active final and has finished, not stalled.
+  const isDone = (id, active) => {
+    const node = model.nodes.get(id);
+    if (node?.type === 'compound') return node.children.some((child) => child.type === 'final' && active.has(child.id));
+    if (node?.type === 'parallel') return node.children.every((child) => isDone(child.id, active));
+    return node?.type === 'final' && active.has(id);
+  };
   const reported = new Set();
   for (const state of result.states) {
     if (leaving.has(state.id)) continue;
-    const terminal = state.nodeIds.some((id) => {
-      const node = model.nodes.get(id);
-      return node?.type === 'final' && node.parentId === root;
-    });
-    if (terminal) continue;
+    const active = new Set(state.nodeIds);
+    if (state.nodeIds.some((id) => model.nodes.get(id)?.type === 'final') && isDone(root, active)) continue;
     const leaves = state.nodeIds.filter((id) => model.nodes.get(id)?.type === 'atomic' || model.nodes.get(id)?.type === 'final');
     const label = leaves.map((id) => stateLabel(model, id)).join(' + ');
     if (reported.has(label)) continue;

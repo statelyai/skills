@@ -1374,11 +1374,14 @@ export function check({ model: modelInput, rules: suppliedRules, modelContent, r
     }
   };
   const describe = (state) => ({ state: state.configuration.map((id) => model.nodes.get(id).path.join('.')), ...project(state.context) });
+  // XState's isInFinalState, which it only checks on entering a final state: the machine is done.
+  const inFinal = (node, active) => {
+    if (node.type === 'compound') return node.children.some((child) => child.type === 'final' && active.has(child.id));
+    if (node.type === 'parallel') return node.children.every((child) => inFinal(child, active));
+    return node.type === 'final' && active.has(node.id);
+  };
   const isTerminalFinal = (state) =>
-    state.configuration.every((id) => {
-      const node = model.nodes.get(id);
-      return node.type === 'final' && (node.parentId === model.root.id || node.parentId === null);
-    });
+    state.configuration.some((id) => model.nodes.get(id).type === 'final') && inFinal(model.root, new Set(state.configuration));
   const enabledEvents = (state) => new Set(state.steps.map((step) => step.eventType));
   /** Under per-event weak fairness an infinite loop must not keep an enabled event waiting forever. */
   const fairLoop = (members) => {
