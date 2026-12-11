@@ -43,8 +43,8 @@ const RESERVED = new Set([
 // Names the module defines itself; user variables must not collide with them.
 const MODULE_NAMES = new Set([
   'conf', 'vars', 'Ctx', 'Nodes', 'Atomic', 'Below', 'Active', 'ActiveNodes', 'Terminal', 'InFinal', 'JsDiv',
-  'JsMod', 'Min', 'Max', 'Abs', 'InDomain', 'Init', 'Next', 'Spec', 'Fire', 'Settle', 'Done', 'ExitChain',
-  'EntryChain', 'ActChain', 'Raised', 'SelAlways', 'SelQueue', 'Bound', 'InitConf', 'InitNodes', 'InitContexts',
+  'JsMod', 'Min', 'Max', 'Abs', 'InDomain', 'Init', 'Next', 'Spec', 'Fire', 'FireSeq', 'Settle', 'Done', 'ExitChain',
+  'EntryChain', 'ActChain', 'ActApply', 'ActSeq', 'AssignEdges', 'Raised', 'SelAlways', 'SelQueue', 'Bound', 'InitConf', 'InitNodes', 'InitContexts',
   'EExit', 'EEnter', 'EEnterNodes', 'EBelow', 'ev', 'pre', 'cf', 'cf2', 'c', 'n', 'a', 'b', 'd', 'S', 'A', 'r', 'f',
   'q', 'k', 'i', 'inner', 'exited', 'entered', 'dev', 'sel',
 ]);
@@ -412,7 +412,11 @@ export function exportNativeTla({ model: modelInput, rules: rulesInput, module =
       }
       if (rest.length) fail(`${where}: dotted variable ${ref} has no TLA+ form`);
       if (domainNames.includes(head)) return ctx === null ? varName.get(head) : `${ctx}.${varName.get(head)}`;
-      if (head in constants) return head;
+      if (head in constants) {
+        return isInternal(head)
+          ? `(${tlaValue(constants[head], `context.${head}`)})`
+          : head;
+      }
       fail(`${where}: unknown variable ${ref}; the native checker would leave this unresolved`);
     },
     inState: inStateExpr(conf),
@@ -449,8 +453,9 @@ export function exportNativeTla({ model: modelInput, rules: rulesInput, module =
     'Abs(a) == IF a >= 0 THEN a ELSE -a',
     '',
   );
-  for (const [name, value] of Object.entries(constants)) emit(`${name} == ${tlaValue(value, `context.${name}`)}`);
-  if (Object.keys(constants).length) emit('');
+  const namedConstants = Object.entries(constants).filter(([name]) => !isInternal(name));
+  for (const [name, value] of namedConstants) emit(`${name} == ${tlaValue(value, `context.${name}`)}`);
+  if (namedConstants.length) emit('');
 
   emit(`VARIABLES conf${domainNames.map((name) => `, ${varName.get(name)}`).join('')}`);
   emit(`vars == <<conf${domainNames.map((name) => `, ${varName.get(name)}`).join('')}>>`);
@@ -497,16 +502,17 @@ export function exportNativeTla({ model: modelInput, rules: rulesInput, module =
           fail(`${owner}: action ${name ?? '(inline code)'} has no expressions in rules.actions; the native checker would leave it unresolved`);
         continue; // named actions without assignments are side effects the checker ignores
       }
-      const env = envFor({ ctx: '@C@', conf: 'pre', event: { type: scope.eventType, where: `action ${name}` } });
-      blocks.push(`[@C@ EXCEPT ${assignments.map(([variable, expression]) => `!.${varName.get(variable)} = ${translate(expression, env, `action ${name}.${variable}`)}`).join(', ')}]`);
+      blocks.push((ctx) => {
+        const env = envFor({ ctx, conf: 'pre', event: { type: scope.eventType, where: `action ${name}` } });
+        return `[${ctx} EXCEPT ${assignments.map(([variable, expression]) => `!.${varName.get(variable)} = ${translate(expression, env, `action ${name}.${variable}`)}`).join(', ')}]`;
+      });
     }
     return blocks;
   };
-  // A sequential chain of blocks; each block reads the previous result where it says @C@
-  // (TLA+ forbids rebinding a LET name, so every step gets a fresh one).
+  // Each block reads the previous result. TLA+ requires fresh LET names.
   const chain = (blocks) => {
     if (!blocks.length) return 'c';
-    const lets = blocks.map((block, i) => `LET c${i + 1} == ${block.replaceAll('@C@', i === 0 ? 'c' : `c${i}`)} IN`);
+    const lets = blocks.map((block, i) => `LET c${i + 1} == ${block(i === 0 ? 'c' : `c${i}`)} IN`);
     return `${lets.join(' ')} c${blocks.length}`;
   };
   const scopeFor = (edge) => ({ eventType: edge.eventType === '' ? null : edge.eventType.startsWith('xstate.done.state.') ? null : edge.eventType });
@@ -535,14 +541,22 @@ export function exportNativeTla({ model: modelInput, rules: rulesInput, module =
   // order, not edge order: an XGraph can list edges in any order, and when two regions
   // assign the same variable the later one wins.
   actionEdges.sort((a, b) => shape.order.get(a.edge.sourceId) - shape.order.get(b.edge.sourceId) || a.index - b.index);
-  const patch = (info) => `[@C@ EXCEPT ${assigned.get(info.index).map((name) => `!.${name} = Act_${info.index}(pre, c0, ev).${name}`).join(', ')}]`;
+  const patchOf = (info, base) => `[${base} EXCEPT ${assigned.get(info.index).map((name) => `!.${name} = Act_${info.index}(pre, c0, ev).${name}`).join(', ')}]`;
   emit(
-    `ExitChain(exited, pre, c, ev) == ${exitNodes.length ? chain(exitNodes.map((node) => `IF ${str(node.id)} \\in exited THEN Exit_${nodeName.get(node.id)}(pre, @C@, ev) ELSE @C@`)) : 'c'}`,
-    `EntryChain(entered, pre, c, ev) == ${entryNodes.length ? chain(entryNodes.map((node) => `IF ${str(node.id)} \\in entered THEN Entry_${nodeName.get(node.id)}(pre, @C@, ev) ELSE @C@`)) : 'c'}`,
+    `ExitChain(exited, pre, c, ev) == ${exitNodes.length ? chain(exitNodes.map((node) => (ctx) => `IF ${str(node.id)} \\in exited THEN Exit_${nodeName.get(node.id)}(pre, ${ctx}, ev) ELSE ${ctx}`)) : 'c'}`,
+    `EntryChain(entered, pre, c, ev) == ${entryNodes.length ? chain(entryNodes.map((node) => (ctx) => `IF ${str(node.id)} \\in entered THEN Entry_${nodeName.get(node.id)}(pre, ${ctx}, ev) ELSE ${ctx}`)) : 'c'}`,
     // Each selected edge's assignments read the context from before the microstep (c0);
     // the variables it assigns are merged over the context after the exit actions, in
-    // edge order, so exit actions and other regions keep the variables it leaves alone.
-    `ActChain(S, pre, c0, c, ev) == ${actionEdges.length ? chain(actionEdges.map((info) => `IF ${info.index} \\in S THEN ${patch(info)} ELSE @C@`)) : 'c'}`,
+    // source document order (exact for tree-selected events), so exit actions and other
+    // regions keep the variables it leaves alone.
+    `ActChain(S, pre, c0, c, ev) == ${actionEdges.length ? chain(actionEdges.map((info) => (ctx) => `IF ${info.index} \\in S THEN ${patchOf(info, ctx)} ELSE ${ctx}`)) : 'c'}`,
+    ...(actionEdges.length
+      ? [
+          `ActApply(i, pre, c0, c, ev) == CASE ${actionEdges.map((info) => `i = ${info.index} -> ${patchOf(info, 'c')}`).join(' [] ')} [] OTHER -> c`,
+          'RECURSIVE ActSeq(_, _, _, _, _)',
+          'ActSeq(A, pre, c0, c, ev) == IF A = <<>> THEN c ELSE ActSeq(Tail(A), pre, c0, ActApply(Head(A), pre, c0, c, ev), ev)',
+        ]
+      : ['ActSeq(A, pre, c0, c, ev) == c']),
     `AssignEdges == ${set(actionEdges.map((info) => String(info.index)))}`,
     '',
   );
@@ -604,6 +618,18 @@ export function exportNativeTla({ model: modelInput, rules: rulesInput, module =
     '      c3 == EntryChain(entered, pre, c2, ev)',
     '      changed == cf2 /= cf \\/ exited /= {} \\/ entered /= {} \\/ (S \\cap AssignEdges) /= {}',
     '  IN <<cf2, c3, Raised(entered, cf2), changed>>',
+    '\\* FireSeq(A, cf, pre, c, ev): same microstep for eventless transitions, merging',
+    '\\* transition patches in XState\'s leaf-walk selection order rather than source doc order.',
+    'FireSeq(A, cf, pre, c, ev) ==',
+    '  LET S == {A[k] : k \\in 1..Len(A)}',
+    '      exited == {n \\in ActiveNodes(cf) : \\E i \\in S : n \\in EExit[i]}',
+    '      entered == UNION {EEnterNodes[i] : i \\in S}',
+    '      cf2 == (cf \\ UNION {EBelow[i] : i \\in S}) \\cup UNION {EEnter[i] : i \\in S}',
+    '      c1 == ExitChain(exited, pre, c, ev)',
+    '      c2 == ActSeq(A, pre, c, c1, ev)',
+    '      c3 == EntryChain(entered, pre, c2, ev)',
+    '      changed == cf2 /= cf \\/ exited /= {} \\/ entered /= {} \\/ (S \\cap AssignEdges) /= {}',
+    '  IN <<cf2, c3, Raised(entered, cf2), changed>>',
     '',
   );
 
@@ -643,20 +669,33 @@ export function exportNativeTla({ model: modelInput, rules: rulesInput, module =
   for (const event of model.events) emitTreeSelector(event);
   for (const event of doneEvents) emitTreeSelector(event);
   emit('');
-  // Eventless selection: per active atomic node, walk up, first enabled always-transition.
+  // Eventless selection: per active atomic node in document order, walk up, first enabled
+  // always-transition, deduplicated by first occurrence to match XState's Set order.
   const alwaysWalks = [];
-  for (const leaf of shape.docOrder.filter((node) => !node.children.length)) {
+  for (const leaf of shape.docOrder.filter((node) => node.type === 'atomic' || node.type === 'final')) {
     const candidates = [];
     for (let current = leaf; current; current = model.nodes.get(current.parentId)) candidates.push(...edgesOf(current, ''));
     if (!candidates.length) continue;
-    let body = '{}';
+    let body = '0';
     for (let i = candidates.length - 1; i >= 0; i--) {
       const guard = guardExpr(candidates[i].edge, { eventType: null });
-      body = guard === 'TRUE' ? `{${candidates[i].index}}` : `IF ${guard} THEN {${candidates[i].index}} ELSE ${body}`;
+      body = guard === 'TRUE' ? `${candidates[i].index}` : `IF ${guard} THEN ${candidates[i].index} ELSE ${body}`;
     }
-    alwaysWalks.push(`IF ${str(leaf.id)} \\in cf THEN ${body} ELSE {}`);
+    alwaysWalks.push(`IF ${str(leaf.id)} \\in cf THEN ${body} ELSE 0`);
   }
-  emit(`SelAlways(cf, pre, c, ev) == ${alwaysWalks.length ? `UNION {${alwaysWalks.join(', ')}}` : '{}'}`);
+  if (!alwaysWalks.length) {
+    emit('SelAlways(cf, pre, c, ev) == <<>>');
+  } else {
+    const steps = alwaysWalks.map((expr, i) => {
+      const prev = i === 0 ? '<<>>' : `q${i}`;
+      const append =
+        i === 0
+          ? `IF r${i + 1} /= 0 THEN <<r${i + 1}>> ELSE <<>>`
+          : `IF r${i + 1} /= 0 /\\ ~(\\E k \\in 1..Len(${prev}) : ${prev}[k] = r${i + 1}) THEN Append(${prev}, r${i + 1}) ELSE ${prev}`;
+      return `LET r${i + 1} == ${expr} IN LET q${i + 1} == ${append} IN`;
+    });
+    emit(`SelAlways(cf, pre, c, ev) == ${steps.join(' ')} q${alwaysWalks.length}`);
+  }
   emit(
     `SelQueue(d, cf, pre, c, ev) == ${doneEvents.length ? `CASE ${doneEvents.map((event) => `d = ${str(event.slice('xstate.done.state.'.length))} -> ${treeSelectors.get(event)}(cf, pre, c, ev)`).join(' [] ')} [] OTHER -> {}` : '{}'}`,
     '',
@@ -675,9 +714,9 @@ export function exportNativeTla({ model: modelInput, rules: rulesInput, module =
     'Settle(cf, c, pre, ev, q, sel, n) ==',
     '  IF Terminal(cf) THEN <<cf, ExitChain(ActiveNodes(cf), pre, c, ev)>>',
     '  ELSE IF n = 0 THEN <<Assert(FALSE, "eventless transitions do not settle"), c>>',
-    '  ELSE LET A == IF sel THEN SelAlways(cf, pre, c, ev) ELSE {} IN',
-    '    IF A /= {} THEN',
-    '      LET r == Fire(A, cf, pre, c, ev) IN',
+    '  ELSE LET A == IF sel THEN SelAlways(cf, pre, c, ev) ELSE <<>> IN',
+    '    IF A /= <<>> THEN',
+    '      LET r == FireSeq(A, cf, pre, c, ev) IN',
     '      Settle(r[1], r[2], pre, ev, q \\o r[3], r[4], n - 1)',
     '    ELSE IF q = <<>> THEN <<cf, c>>',
     '    ELSE LET d == Head(q)',
@@ -719,7 +758,7 @@ export function exportNativeTla({ model: modelInput, rules: rulesInput, module =
       `  /\\ \\E ev \\in Payloads_${name} :`,
       `       LET S == ${treeSelectors.get(event)}(conf, conf, Ctx, ev) IN`,
       '       \\* An unhandled event still runs eventless transitions, which read in() against conf.',
-      '       /\\ (S /= {} \\/ SelAlways(conf, conf, Ctx, ev) /= {})',
+      '       /\\ (S /= {} \\/ SelAlways(conf, conf, Ctx, ev) /= <<>>)',
       '       /\\ LET r == IF S /= {} THEN Fire(S, conf, conf, Ctx, ev) ELSE <<conf, Ctx, <<>>, TRUE>>',
       '              f == Settle(r[1], r[2], conf, ev, r[3], TRUE, Bound)',
       `          IN ${['conf\' = f[1]', ...assign('f[2]')].join(' /\\ ')}`,
