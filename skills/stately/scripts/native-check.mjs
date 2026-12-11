@@ -36,6 +36,19 @@ function fail(message) {
 const TOKEN =
   /\s*(?:(\d+(?:\.\d+)?)|('(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*")|([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*)|(==|!=|<=|>=|&&|\|\||[-+*/%<>!(),?:]))/y;
 
+const STRING_ESCAPES = {
+  n: '\n',
+  r: '\r',
+  t: '\t',
+  f: '\f',
+  b: '\b',
+  '"': '"',
+  "'": "'",
+  '\\': '\\',
+};
+const decodeStringLiteral = (literal) =>
+  literal.replace(/\\(.)/g, (_escape, key) => STRING_ESCAPES[key] ?? key);
+
 export function parseExpression(source) {
   if (typeof source !== 'string' || !source.trim())
     fail(`empty expression`);
@@ -52,7 +65,7 @@ export function parseExpression(source) {
     position = TOKEN.lastIndex;
     if (match[1] !== undefined) tokens.push({ kind: 'number', value: Number(match[1]) });
     else if (match[2] !== undefined)
-      tokens.push({ kind: 'string', value: match[2].slice(1, -1).replace(/\\(.)/g, '$1') });
+      tokens.push({ kind: 'string', value: decodeStringLiteral(match[2].slice(1, -1)) });
     else if (match[3] !== undefined) {
       const word = match[3];
       if (word === 'true' || word === 'false') tokens.push({ kind: 'bool', value: word === 'true' });
