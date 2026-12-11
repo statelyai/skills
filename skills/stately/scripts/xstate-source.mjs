@@ -358,14 +358,14 @@ var V6_ARG_BINDINGS = [
   "system"
 ];
 
-// packages/graph-tools/src/machineProfile.ts
-var XSTATE_V6_UNRESOLVED_TARGET_META = "@statelyai.xstate.v6.unresolvedTarget";
-
 // packages/graph-tools/src/codeExpression.ts
 function isCodeExpression(value) {
   return Boolean(
     value && typeof value === "object" && !Array.isArray(value) && value["@type"] === "code" && typeof value.expr === "string"
   );
+}
+function bigintCodeExpression(value) {
+  return { "@type": "code", lang: "ts", expr: `${value}n` };
 }
 function containsCodeExpression(value, seen = /* @__PURE__ */ new WeakSet()) {
   if (!value || typeof value !== "object") return false;
@@ -376,6 +376,12 @@ function containsCodeExpression(value, seen = /* @__PURE__ */ new WeakSet()) {
     (child) => containsCodeExpression(child, seen)
   );
 }
+
+// packages/graph-tools/src/jsonSchemaToTSType.ts
+var BIGINT_SCHEMA = { tsType: "bigint" };
+
+// packages/graph-tools/src/machineProfile.ts
+var XSTATE_V6_UNRESOLVED_TARGET_META = "@statelyai.xstate.v6.unresolvedTarget";
 
 // packages/graph-tools/src/functionTransitionProjection.ts
 var import_typescript = __toESM(require_typescript(), 1);
@@ -724,6 +730,8 @@ function typeNodeToJsonSchema(node, bindings = /* @__PURE__ */ new Map(), resolv
       return { type: "string" };
     case import_typescript2.default.SyntaxKind.NumberKeyword:
       return { type: "number" };
+    case import_typescript2.default.SyntaxKind.BigIntKeyword:
+      return BIGINT_SCHEMA;
     case import_typescript2.default.SyntaxKind.BooleanKeyword:
       return { type: "boolean" };
     case import_typescript2.default.SyntaxKind.NullKeyword:
@@ -979,6 +987,9 @@ function schemaExpressionToValue(node, bindings, imports, requireObject = false)
   if (Object.hasOwn(primitive, name.text) && value.arguments.length === 0) {
     if (requireObject) return null;
     return { type: primitive[name.text] };
+  }
+  if (name.text === "bigint" && value.arguments.length === 0) {
+    return requireObject ? null : BIGINT_SCHEMA;
   }
   if (name.text === "array" && value.arguments.length === 1 && !requireObject) {
     const items = schemaExpressionToValue(
@@ -2858,6 +2869,18 @@ function withWrapperProjection(transition, wrapper) {
     }
   };
 }
+function numericLiteralValue(node) {
+  const negative = import_typescript2.default.isPrefixUnaryExpression(node) && node.operator === import_typescript2.default.SyntaxKind.MinusToken;
+  const literal = negative ? node.operand : node;
+  if (import_typescript2.default.isNumericLiteral(literal)) {
+    return negative ? -Number(literal.text) : Number(literal.text);
+  }
+  if (import_typescript2.default.isBigIntLiteral(literal)) {
+    const value = BigInt(literal.text.slice(0, -1));
+    return bigintCodeExpression(negative ? -value : value);
+  }
+  return void 0;
+}
 function expressionToValue(expression, bindings, context = {}, depth = 0) {
   if (depth > 30) return void 0;
   const node = unwrapExpression(expression);
@@ -2956,9 +2979,8 @@ function expressionToValue(expression, bindings, context = {}, depth = 0) {
     }
     return node.text;
   }
-  if (import_typescript2.default.isNumericLiteral(node)) {
-    return Number(node.text);
-  }
+  const numeric = numericLiteralValue(node);
+  if (numeric !== void 0) return numeric;
   if (node.kind === import_typescript2.default.SyntaxKind.TrueKeyword) {
     return true;
   }
