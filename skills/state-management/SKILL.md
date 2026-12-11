@@ -28,14 +28,14 @@ For a new design, start with the domain events and constraints.
 6. Assign ownership using the table below. Map the model to the target library
    when the task calls for implementation.
 
-| Value | Owner |
-| --- | --- |
-| Transient UI state | Closest component that owns it |
-| Shared client state | Common owner, reducer, or store |
-| Shareable navigation or filters | URL |
-| Remote data and freshness | Server cache or query layer |
-| Timers, subscriptions, and DOM handles | Ref or external mutable object |
-| Undo or audit history | Explicit log or stack at the owning boundary |
+| Value                                  | Owner                                        |
+| -------------------------------------- | -------------------------------------------- |
+| Transient UI state                     | Closest component that owns it               |
+| Shared client state                    | Common owner, reducer, or store              |
+| Shareable navigation or filters        | URL                                          |
+| Remote data and freshness              | Server cache or query layer                  |
+| Timers, subscriptions, and DOM handles | Ref or external mutable object               |
+| Undo or audit history                  | Explicit log or stack at the owning boundary |
 
 ## Represent mutually exclusive modes
 
@@ -44,26 +44,26 @@ status the data its consumers need.
 
 ```ts
 type UploadFlags = {
-	isUploading: boolean;
-	isComplete: boolean;
-	error: string | null;
-	url: string | null;
+  isUploading: boolean;
+  isComplete: boolean;
+  error: string | null;
+  url: string | null;
 };
 
 const conflicting: UploadFlags = {
-	isUploading: false,
-	isComplete: true,
-	error: 'Connection lost',
-	url: null,
+  isUploading: false,
+  isComplete: true,
+  error: "Connection lost",
+  url: null,
 };
 
 type Upload =
-	| { status: 'idle' }
-	| { status: 'uploading' }
-	| { status: 'complete'; url: string }
-	| { status: 'failed'; error: string };
+  | { status: "idle" }
+  | { status: "uploading" }
+  | { status: "complete"; url: string }
+  | { status: "failed"; error: string };
 
-const canRetry = (upload: Upload) => upload.status === 'failed';
+const canRetry = (upload: Upload) => upload.status === "failed";
 ```
 
 A successful upload now requires a URL. Retry availability comes from the
