@@ -603,7 +603,7 @@ export function parseRules(input) {
       return [variable, parseExpression(source)];
     });
   }
-  const events = {};
+  const events = Object.create(null);
   for (const [name, spec] of Object.entries(input.events ?? {})) {
     if (!record(spec) || !Array.isArray(spec.payloads) || !spec.payloads.length)
       fail(`event ${name} needs { payloads: [...] }`);
@@ -949,7 +949,7 @@ class Engine {
         const next = this.applyActions(node.exit, context, event, node.id);
         return next === context ? undefined : { context: next };
       };
-    const on = {};
+    const on = Object.create(null);
     for (const edge of this.model.outgoing.get(node.id) ?? []) {
       const transition = this.transitionConfig(edge);
       if (edge.eventType === '') (config.always ??= []).push(transition);
