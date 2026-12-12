@@ -3390,8 +3390,62 @@ function hasV6Syntax(source) {
   if (source.startsWith("/* @statelyai/sync-xstate-v6 */\n")) return true;
   const file = sourceFile(source);
   const bindings = collectBindings(file);
+  const imports = collectSourceImports(file);
   let found = false;
-  const visitedSyntaxBindings = /* @__PURE__ */ new Set();
+  const visitedSyntaxBindings = /* @__PURE__ */ new Map();
+  function isDataKey(key) {
+    return ["context", "input", "output", "meta", "params"].includes(key);
+  }
+  function isNameMap(context) {
+    return context === "statesMap" || context === "transitionMap";
+  }
+  const machineDataCreators = /* @__PURE__ */ new Set([
+    "assign",
+    "raise",
+    "sendTo",
+    "sendParent",
+    "emit",
+    "cancel",
+    "spawnChild",
+    "stopChild",
+    "log"
+  ]);
+  function isMachineDataCreatorCall(node) {
+    if (import_typescript2.default.isPropertyAccessExpression(node.expression)) {
+      const receiver = unwrapExpression(node.expression.expression);
+      if (node.expression.name.text === "assign" && import_typescript2.default.isIdentifier(receiver) && receiver.text === "Object") {
+        return false;
+      }
+      return machineDataCreators.has(node.expression.name.text);
+    }
+    if (!import_typescript2.default.isIdentifier(node.expression)) return false;
+    const localName = node.expression.text;
+    const imported = imports.get(localName);
+    if (imported) {
+      return ["xstate", "xstate-v5", "xstate-v6"].includes(imported.package) && machineDataCreators.has(imported.import);
+    }
+    return machineDataCreators.has(localName);
+  }
+  function childSyntaxContext(parent, key) {
+    if (parent === "data") return "data";
+    if (parent === "statesMap") return "config";
+    if (parent === "transitionMap") return "transitionConfig";
+    if (parent === "config" && key === "states") return "statesMap";
+    if (parent === "config" && (key === "on" || key === "after")) {
+      return "transitionMap";
+    }
+    if (key !== null && [
+      "always",
+      "choice",
+      "onDone",
+      "onError",
+      "onSnapshot",
+      "onTimeout"
+    ].includes(key)) {
+      return "transitionConfig";
+    }
+    return void 0;
+  }
   function containsFunction(expression, seenBindings = /* @__PURE__ */ new Set()) {
     if (import_typescript2.default.isFunctionDeclaration(expression)) {
       return true;
@@ -3481,43 +3535,81 @@ function hasV6Syntax(source) {
       return false;
     });
   }
-  function visitSyntax(node) {
+  function isV6ConfigSyntax(key, expression, context) {
+    if (context === "data" || isNameMap(context)) return false;
+    if (isDataKey(key)) {
+      return context === "transitionConfig" && key === "context";
+    }
+    if (key === "triggers" || key === "internalEvents" || key === "matches" || key === "actorSources" || key === "timeout" || key === "onTimeout" || key === "choice" || key === "route") {
+      return true;
+    }
+    if (["entry", "exit", "actions"].includes(key) && containsEnqueueAction(expression)) {
+      return true;
+    }
+    const transitionMap = key === "on" || key === "after";
+    if (transitionMap && containsFunctionTransitionMap(expression)) {
+      return true;
+    }
+    return ["always", "onDone", "onError", "onSnapshot"].includes(key) && containsFunction(expression);
+  }
+  function visitSyntax(node, context = void 0) {
     if (found) return;
-    if (import_typescript2.default.isCallExpression(node) && import_typescript2.default.isPropertyAccessExpression(node.expression) && ["createStateConfig", "createInvoke"].includes(node.expression.name.text)) {
-      found = true;
-      return;
+    if (import_typescript2.default.isCallExpression(node)) {
+      if (import_typescript2.default.isPropertyAccessExpression(node.expression) && ["createStateConfig", "createInvoke"].includes(
+        node.expression.name.text
+      )) {
+        found = true;
+        return;
+      }
+      if (isMachineDataCreatorCall(node)) {
+        for (const argument of node.arguments) {
+          visitSyntax(argument, "data");
+        }
+        return;
+      }
     }
     if (import_typescript2.default.isIdentifier(node)) {
       const binding = bindings.get(node.text);
-      if (binding && !visitedSyntaxBindings.has(binding)) {
-        visitedSyntaxBindings.add(binding);
-        visitSyntax(binding);
+      if (binding) {
+        let visitedContexts = visitedSyntaxBindings.get(binding);
+        if (!visitedContexts) {
+          visitedContexts = /* @__PURE__ */ new Set();
+          visitedSyntaxBindings.set(binding, visitedContexts);
+        }
+        if (!visitedContexts.has(context)) {
+          visitedContexts.add(context);
+          visitSyntax(binding, context);
+        }
       }
       if (found) return;
     }
     if (import_typescript2.default.isPropertyAssignment(node)) {
       const key = propName(node.name);
-      if (key !== null) {
-        if (key === "triggers" || key === "internalEvents" || key === "matches" || key === "actorSources" || key === "timeout" || key === "onTimeout" || key === "choice" || key === "route") {
-          found = true;
-          return;
-        }
-        if (["entry", "exit", "actions"].includes(key) && containsEnqueueAction(node.initializer)) {
-          found = true;
-          return;
-        }
-        const transitionMap = key === "on" || key === "after";
-        if (transitionMap && containsFunctionTransitionMap(node.initializer)) {
-          found = true;
-          return;
-        }
-        if (["always", "onDone", "onError", "onSnapshot"].includes(key) && containsFunction(node.initializer)) {
-          found = true;
-          return;
-        }
+      const dataValue = key !== null && isDataKey(key) && !isNameMap(context);
+      if (key !== null && isV6ConfigSyntax(key, node.initializer, context)) {
+        found = true;
+        return;
       }
+      visitSyntax(
+        node.initializer,
+        dataValue ? "data" : childSyntaxContext(context, key)
+      );
+      return;
     }
-    import_typescript2.default.forEachChild(node, visitSyntax);
+    if (import_typescript2.default.isShorthandPropertyAssignment(node)) {
+      const key = propName(node.name);
+      const dataValue = key !== null && isDataKey(key) && !isNameMap(context);
+      if (key !== null && isV6ConfigSyntax(key, node.name, context)) {
+        found = true;
+        return;
+      }
+      visitSyntax(
+        node.name,
+        dataValue ? "data" : childSyntaxContext(context, key)
+      );
+      return;
+    }
+    import_typescript2.default.forEachChild(node, (child) => visitSyntax(child, context));
   }
   function hasConfigProperty(expression, key, seen = /* @__PURE__ */ new Set()) {
     const value = unwrapExpression(expression);
@@ -3546,7 +3638,7 @@ function hasV6Syntax(source) {
           found = true;
           return;
         }
-        visitSyntax(config);
+        visitSyntax(config, "config");
       }
       for (const setupConfig of setupConfigExpressionsForCreateMachine(
         node,
