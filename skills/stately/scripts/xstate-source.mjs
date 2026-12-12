@@ -457,7 +457,28 @@ function propName(name) {
   if (import_typescript2.default.isIdentifier(name) || import_typescript2.default.isStringLiteral(name) || import_typescript2.default.isNumericLiteral(name)) {
     return name.text;
   }
+  if (import_typescript2.default.isComputedPropertyName(name)) {
+    const expression = unwrapExpression(name.expression);
+    if (import_typescript2.default.isStringLiteral(expression) || import_typescript2.default.isNumericLiteral(expression) || import_typescript2.default.isNoSubstitutionTemplateLiteral(expression)) {
+      return expression.text;
+    }
+  }
   return null;
+}
+function setOwnProperty(target, key, value) {
+  if (key !== "__proto__") {
+    target[key] = value;
+    return;
+  }
+  Object.defineProperty(target, key, {
+    value,
+    enumerable: true,
+    configurable: true,
+    writable: true
+  });
+}
+function isPrototypeAssignment(property) {
+  return !import_typescript2.default.isComputedPropertyName(property.name) && propName(property.name) === "__proto__";
 }
 function unwrapExpression(node) {
   if (import_typescript2.default.isAsExpression(node) || import_typescript2.default.isSatisfiesExpression(node) || import_typescript2.default.isNonNullExpression(node) || import_typescript2.default.isParenthesizedExpression(node)) {
@@ -713,7 +734,7 @@ function typeNodeToJsonSchema(node, bindings = /* @__PURE__ */ new Map(), resolv
       const name = propName(member.name);
       const schema = typeNodeToJsonSchema(member.type, bindings, resolving);
       if (!name || schema === null) return null;
-      properties[name] = schema;
+      setOwnProperty(properties, name, schema);
       if (!member.questionToken) required.push(name);
     }
     return {
@@ -808,7 +829,7 @@ function typeNodeToJsonSchema(node, bindings = /* @__PURE__ */ new Map(), resolv
       const propertyName = propName(member.name);
       const schema = typeNodeToJsonSchema(member.type, bindings, nextResolving);
       if (!propertyName || schema === null) return null;
-      properties[propertyName] = schema;
+      setOwnProperty(properties, propertyName, schema);
       if (member.questionToken) required.delete(propertyName);
       else required.add(propertyName);
     }
@@ -865,26 +886,13 @@ function jsonLiteralExpressionToValue(expression) {
   const keys = /* @__PURE__ */ new Set();
   for (const property of node.properties) {
     if (!import_typescript2.default.isPropertyAssignment(property)) return void 0;
-    let key;
-    if (import_typescript2.default.isComputedPropertyName(property.name)) {
-      const computed = unwrapExpression(property.name.expression);
-      key = import_typescript2.default.isStringLiteral(computed) || import_typescript2.default.isNoSubstitutionTemplateLiteral(computed) ? computed.text : null;
-    } else {
-      key = propName(property.name);
-    }
+    const key = propName(property.name);
     if (key === null || keys.has(key)) return void 0;
-    if (!import_typescript2.default.isComputedPropertyName(property.name) && key === "__proto__") {
-      continue;
-    }
+    if (isPrototypeAssignment(property)) continue;
     const value = jsonLiteralExpressionToValue(property.initializer);
     if (value === void 0) return void 0;
     keys.add(key);
-    Object.defineProperty(result, key, {
-      value,
-      enumerable: true,
-      configurable: true,
-      writable: true
-    });
+    setOwnProperty(result, key, value);
   }
   return result;
 }
@@ -1016,7 +1024,8 @@ function schemaExpressionToValue(node, bindings, imports, requireObject = false)
       imports
     );
     if (key === null || schema === null) return null;
-    properties[key] = schema;
+    if (isPrototypeAssignment(property)) continue;
+    setOwnProperty(properties, key, schema);
     if (!outerOptional && !schemaChainIncludes(initializer, "default")) {
       required.push(key);
     }
@@ -1035,7 +1044,7 @@ function schemasObjectToValue(node, bindings, imports) {
   for (const property of value.properties) {
     if (!import_typescript2.default.isPropertyAssignment(property)) continue;
     const key = propName(property.name);
-    if (!key) continue;
+    if (!key || isPrototypeAssignment(property)) continue;
     if ([
       "events",
       "internalEvents",
@@ -1053,9 +1062,11 @@ function schemasObjectToValue(node, bindings, imports) {
           imports,
           key !== "children" && key !== "rejections"
         );
-        if (eventType && schema2 !== null) events[eventType] = schema2;
+        if (eventType && schema2 !== null && !isPrototypeAssignment(eventProperty)) {
+          setOwnProperty(events, eventType, schema2);
+        }
       }
-      result[key] = events;
+      setOwnProperty(result, key, events);
       continue;
     }
     if (["actions", "guards"].includes(key) && import_typescript2.default.isObjectLiteralExpression(property.initializer)) {
@@ -1069,9 +1080,15 @@ function schemasObjectToValue(node, bindings, imports) {
           (candidate) => import_typescript2.default.isPropertyAssignment(candidate) && propName(candidate.name) === "params"
         );
         const schema2 = params ? schemaExpressionToValue(params.initializer, bindings, imports) : null;
-        implementations[name] = schema2 !== null ? { params: schema2 } : {};
+        if (!isPrototypeAssignment(implementation)) {
+          setOwnProperty(
+            implementations,
+            name,
+            schema2 !== null ? { params: schema2 } : {}
+          );
+        }
       }
-      result[key] = implementations;
+      setOwnProperty(result, key, implementations);
       continue;
     }
     const schema = schemaExpressionToValue(
@@ -1092,9 +1109,9 @@ function schemasObjectToValue(node, bindings, imports) {
           continue;
         }
       }
-      result[key] = schema.properties ?? {};
+      setOwnProperty(result, key, schema.properties ?? {});
     } else {
-      result[key] = schema;
+      setOwnProperty(result, key, schema);
     }
   }
   return result;
@@ -1456,9 +1473,16 @@ function rejectionFromCall(node, bindings, depth) {
     for (const property of reason.properties) {
       const key = (import_typescript2.default.isPropertyAssignment(property) || import_typescript2.default.isShorthandPropertyAssignment(property)) && propName(property.name);
       if (!key) return void 0;
+      if (import_typescript2.default.isPropertyAssignment(property) && isPrototypeAssignment(property)) {
+        continue;
+      }
       const initializer = import_typescript2.default.isPropertyAssignment(property) ? unwrapExpression(property.initializer) : property.name;
       const literal = expressionToValue(initializer, bindings, {}, depth + 1);
-      value[key] = isStaticLiteral(initializer) && literal !== void 0 ? literal : inlineCodeExpression(initializer.getText());
+      setOwnProperty(
+        value,
+        key,
+        isStaticLiteral(initializer) && literal !== void 0 ? literal : inlineCodeExpression(initializer.getText())
+      );
     }
     if (typeof value.type !== "string") return void 0;
     reasons.push(value);
@@ -2729,9 +2753,13 @@ function objectLiteralToValue(node, bindings, context, depth, overrides = /* @__
   for (const property of node.properties) {
     if (context.contractMap && import_typescript2.default.isMethodDeclaration(property) && property.body) {
       const key2 = propName(property.name);
-      if (key2 && key2 !== "__proto__") {
-        result[key2] = inlineCodeExpression(
-          `function(${property.parameters.map((param) => param.getText()).join(", ")}) ${property.body.getText()}`
+      if (key2) {
+        setOwnProperty(
+          result,
+          key2,
+          inlineCodeExpression(
+            `function(${property.parameters.map((param) => param.getText()).join(", ")}) ${property.body.getText()}`
+          )
         );
       }
       continue;
@@ -2739,13 +2767,17 @@ function objectLiteralToValue(node, bindings, context, depth, overrides = /* @__
     if (context.v6 && import_typescript2.default.isMethodDeclaration(property) && property.body) {
       const key2 = propName(property.name);
       const childContext2 = key2 ? propertyContext(context, key2) : void 0;
-      if (key2 && key2 !== "__proto__" && childContext2?.transitionValue) {
-        result[key2] = normalizeFunctionTransition(
-          // A method has the parameters and block body of a function declaration.
-          property,
-          bindings,
-          depth + 1,
-          childContext2.eventlessValue
+      if (key2 && childContext2?.transitionValue) {
+        setOwnProperty(
+          result,
+          key2,
+          normalizeFunctionTransition(
+            // A method has the parameters and block body of a function declaration.
+            property,
+            bindings,
+            depth + 1,
+            childContext2.eventlessValue
+          )
         );
       }
       continue;
@@ -2760,7 +2792,9 @@ function objectLiteralToValue(node, bindings, context, depth, overrides = /* @__
         depth + 1
       );
       if (isRecordValue(spread) && !isCodeExpression(spread)) {
-        Object.assign(result, spread);
+        for (const [spreadKey, spreadValue] of Object.entries(spread)) {
+          setOwnProperty(result, spreadKey, spreadValue);
+        }
       }
       continue;
     }
@@ -2768,9 +2802,12 @@ function objectLiteralToValue(node, bindings, context, depth, overrides = /* @__
       continue;
     }
     const key = propName(property.name);
-    if (!key) continue;
+    if (key === null) continue;
+    if (import_typescript2.default.isPropertyAssignment(property) && isPrototypeAssignment(property)) {
+      continue;
+    }
     if (overrides.has(key)) {
-      result[key] = overrides.get(key);
+      setOwnProperty(result, key, overrides.get(key));
       continue;
     }
     if (context.v6 && !context.assignmentValue && key === "schemas" && import_typescript2.default.isPropertyAssignment(property)) {
@@ -2780,7 +2817,7 @@ function objectLiteralToValue(node, bindings, context, depth, overrides = /* @__
         context.imports
       );
       if (schemas) {
-        result[key] = schemas;
+        setOwnProperty(result, key, schemas);
         continue;
       }
     }
@@ -2795,7 +2832,7 @@ function objectLiteralToValue(node, bindings, context, depth, overrides = /* @__
       if (childContext2.implementationValue && childValue2 === void 0) {
         continue;
       }
-      result[key] = childValue2;
+      setOwnProperty(result, key, childValue2);
       continue;
     }
     const childContext = propertyContext(context, key);
@@ -2808,7 +2845,7 @@ function objectLiteralToValue(node, bindings, context, depth, overrides = /* @__
     if (childContext.implementationValue && childValue === void 0) {
       continue;
     }
-    result[key] = childValue;
+    setOwnProperty(result, key, childValue);
   }
   if (context.v6 && context.transitionValue && ("guard" in result || "actions" in result)) {
     result.meta = {
@@ -3022,9 +3059,11 @@ function expressionToValue(expression, bindings, context = {}, depth = 0) {
     }
     if (import_typescript2.default.isObjectLiteralExpression(node)) {
       const keys = node.properties.map(
-        (property) => import_typescript2.default.isPropertyAssignment(property) && !import_typescript2.default.isComputedPropertyName(property.name) ? propName(property.name) : null
+        (property) => import_typescript2.default.isPropertyAssignment(property) ? propName(property.name) : null
       );
-      if (keys.some((key) => key === null || key === "__proto__") || new Set(keys).size !== keys.length) {
+      if (node.properties.some(
+        (property, index) => keys[index] === null || import_typescript2.default.isPropertyAssignment(property) && isPrototypeAssignment(property)
+      ) || new Set(keys).size !== keys.length) {
         return inlineCodeExpression(node.getText());
       }
     } else if (!import_typescript2.default.isArrayLiteralExpression(node) || node.elements.some(
@@ -3456,24 +3495,26 @@ function hasV6Syntax(source) {
       }
       if (found) return;
     }
-    if (import_typescript2.default.isPropertyAssignment(node) && (import_typescript2.default.isIdentifier(node.name) || import_typescript2.default.isStringLiteral(node.name))) {
-      const key = node.name.text;
-      if (key === "triggers" || key === "internalEvents" || key === "matches" || key === "actorSources" || key === "timeout" || key === "onTimeout" || key === "choice" || key === "route") {
-        found = true;
-        return;
-      }
-      if (["entry", "exit", "actions"].includes(key) && containsEnqueueAction(node.initializer)) {
-        found = true;
-        return;
-      }
-      const transitionMap = key === "on" || key === "after";
-      if (transitionMap && containsFunctionTransitionMap(node.initializer)) {
-        found = true;
-        return;
-      }
-      if (["always", "onDone", "onError", "onSnapshot"].includes(key) && containsFunction(node.initializer)) {
-        found = true;
-        return;
+    if (import_typescript2.default.isPropertyAssignment(node)) {
+      const key = propName(node.name);
+      if (key !== null) {
+        if (key === "triggers" || key === "internalEvents" || key === "matches" || key === "actorSources" || key === "timeout" || key === "onTimeout" || key === "choice" || key === "route") {
+          found = true;
+          return;
+        }
+        if (["entry", "exit", "actions"].includes(key) && containsEnqueueAction(node.initializer)) {
+          found = true;
+          return;
+        }
+        const transitionMap = key === "on" || key === "after";
+        if (transitionMap && containsFunctionTransitionMap(node.initializer)) {
+          found = true;
+          return;
+        }
+        if (["always", "onDone", "onError", "onSnapshot"].includes(key) && containsFunction(node.initializer)) {
+          found = true;
+          return;
+        }
       }
     }
     import_typescript2.default.forEachChild(node, visitSyntax);
