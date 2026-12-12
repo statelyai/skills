@@ -234,8 +234,10 @@ checker errors. When rules are both broken and `not-checked`, the exit code is
 
 ## Rules on the model
 
-A saved model can hold its rules on the acceptance criteria of its requirements
-(`data.statelySpec`). Each criterion takes an optional `rule` with the fields of
+A saved model's rules live on the acceptance criteria of the project spec's
+requirements bound to it. `read_stately_model` returns the graph with those
+requirements in `data.statelySpec`, which is where the checker reads them; a
+graph you write yourself can carry them there too. Each criterion takes an optional `rule` with the fields of
 a rules-file rule except `id` and `description`:
 
 ```json

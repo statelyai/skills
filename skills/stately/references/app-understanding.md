@@ -18,8 +18,8 @@ The coding host reads source. Stately stores and displays the resulting estimate
    keyboard shortcuts and gestures, themes and localization, integrations,
    import and export, and CLI or API commands.
 3. Save the complete inventory with `save_stately_models` before any flow work.
-   Omit `machines` to save features alone; the server stores them on a
-   "Feature inventory" model, and later inventory-only saves update it. Save
+   Omit `machines` to save features alone; they go to the project's one
+   feature spec, where each feature keeps the id it gets on first save. Save
    more than 100 features in batches with `featuresMode: "merge"`. Honor
    project links and retain the returned IDs. If the tool is absent, keep the
    inventory as an artifact and report saving as pending. Never call missing
@@ -36,7 +36,7 @@ The coding host reads source. Stately stores and displays the resulting estimate
 1. Scope the read to the changed capability. Reuse saved IDs and results already
    in this task's context. Use `get_stately_spec` with `machineId` and `query` when the model is known,
    or `projectId` and `query` otherwise (a feature name or source path fragment).
-   A machine may carry the whole project inventory; keep `query` on small reads. Read the
+   Keep `query` on small reads. Read the
    full project inventory only for an app-wide audit, export, or an explicit
    inventory replacement. A scoped result does not establish full coverage.
 2. Inspect current source and tests. Read only models whose flow, stories or
@@ -84,11 +84,13 @@ load remaining machines and resolve failures first.
 
 ## Browser-local projects
 
-MCP cannot read or write IndexedDB. For maintenance, ask for exported XGraph
-files before claiming to have read the existing inventory. Return updated
-XGraph JSON with features in `data.statelyMcpModel.features` and authored spec
-annotations in `data.statelySpec`. The user imports a copy, reconciles changes,
-and saves it in the local project. Preserve the original until reconciliation.
+MCP cannot read or write IndexedDB. For maintenance, ask for the exported spec
+JSON (Stories or Features page, **Download JSON**) and exported XGraph files
+before claiming to have read the existing inventory. Return an updated spec
+file (`format: "stately-feature-spec"`, keeping every id) and updated XGraph
+JSON for changed flows. The user imports each graph as a copy, reconciles
+changes, then chooses **Import spec file**; new and changed entries arrive as
+drafts. Preserve the original until reconciliation.
 
 ## Repository instruction
 
