@@ -6,6 +6,7 @@ Stately Skills are Claude skills for keeping your code, docs, and diagrams in sy
 
 <!-- list of skills in skills/ directory, linking to each skill's README.md with its frontmatter description -->
 
+- **[etude](skills/etude/README.md)** - Shape a program by having a person rate its outputs. Write a program (prompt, code, or an agent) for a goal, show its outputs in a scrollable review feed (text, code, drawings, images, generated pages, or a running app with an overlay), read the ratings and comments, update rules.md and the program, recheck accepted outputs, and repeat until new inputs come out right on the first try. Use when the user says "etude", "use etude for X", "review loop", or wants to improve any generator (emails in their voice, summaries, layouts, feature maps of an app, code) by critiquing examples.
 - **[model-based-testing](skills/model-based-testing/README.md)** - Write model-based tests with @xstate/test 2.0 beta, replace existing end-to-end tests without losing coverage, and visualize the test model in Stately.
 - **[readme](skills/readme/README.md)** - Keep README files in sync with the codebase using symbolic HTML comments.
 - **[state-management](skills/state-management/README.md)** - Model, review, and refactor application state so source state stays minimal, derived state is computed, and impossible states are not representable.

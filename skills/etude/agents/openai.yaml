@@ -1,0 +1,4 @@
+interface:
+  display_name: "Etude"
+  short_description: "Shape a program by rating its outputs"
+  default_prompt: "Use $etude to improve a program by reviewing its outputs."
