@@ -3342,6 +3342,18 @@ function collectSourceImports(file) {
   }
   return imports;
 }
+function isXStateSetupCall(node, imports) {
+  if (import_typescript2.default.isIdentifier(node.expression)) {
+    const imported2 = imports.get(node.expression.text);
+    return node.expression.text === "setup" || imported2?.import === "setup" && imported2.package.includes("xstate");
+  }
+  if (!import_typescript2.default.isPropertyAccessExpression(node.expression) || !import_typescript2.default.isIdentifier(node.expression.expression) || node.expression.name.text !== "setup") {
+    return false;
+  }
+  const imported = imports.get(node.expression.expression.text);
+  if (!imported) return false;
+  return imported.importKind === "namespace" && imported.package.includes("xstate");
+}
 function isCreateMachineCall(node) {
   return isXStateMachineFactory(node.expression);
 }
@@ -3375,7 +3387,7 @@ function setupConfigExpressionsForCreateMachine(node, bindings) {
       return binding && !import_typescript2.default.isFunctionDeclaration(binding) ? findSetupConfigs(binding, seen) : [];
     }
     if (!import_typescript2.default.isCallExpression(receiver)) return [];
-    if (import_typescript2.default.isIdentifier(receiver.expression) && (imports.get(receiver.expression.text)?.import === "setup" && imports.get(receiver.expression.text)?.package.includes("xstate") || receiver.expression.text === "setup") || import_typescript2.default.isPropertyAccessExpression(receiver.expression) && import_typescript2.default.isIdentifier(receiver.expression.expression) && receiver.expression.name.text === "setup" && imports.get(receiver.expression.expression.text)?.importKind === "namespace" && imports.get(receiver.expression.expression.text)?.package.includes("xstate")) {
+    if (isXStateSetupCall(receiver, imports)) {
       return receiver.arguments[0] ? [receiver.arguments[0]] : [];
     }
     if (import_typescript2.default.isPropertyAccessExpression(receiver.expression) && receiver.expression.name.text === "extend") {
@@ -3393,11 +3405,35 @@ function hasV6Syntax(source) {
   const imports = collectSourceImports(file);
   let found = false;
   const visitedSyntaxBindings = /* @__PURE__ */ new Map();
+  const scannedMachineCalls = /* @__PURE__ */ new Set();
+  function isSetupFactoryReceiver(value, seen = /* @__PURE__ */ new Set()) {
+    const receiver = unwrapExpression(value);
+    if (import_typescript2.default.isIdentifier(receiver)) {
+      const imported = imports.get(receiver.text);
+      if (imported?.importKind === "namespace" && imported.package.includes("xstate")) {
+        return true;
+      }
+      if (seen.has(receiver.text)) return false;
+      seen.add(receiver.text);
+      const binding = bindings.get(receiver.text);
+      return Boolean(
+        binding && !import_typescript2.default.isFunctionDeclaration(binding) && isSetupFactoryReceiver(binding, seen)
+      );
+    }
+    if (!import_typescript2.default.isCallExpression(receiver)) return false;
+    if (isXStateSetupCall(receiver, imports)) return true;
+    return import_typescript2.default.isPropertyAccessExpression(receiver.expression) && receiver.expression.name.text === "extend" && isSetupFactoryReceiver(receiver.expression.expression, seen);
+  }
+  function isProfileCreateMachineCall(node) {
+    if (!isCreateMachineCall(node)) return false;
+    if (!import_typescript2.default.isPropertyAccessExpression(node.expression)) return true;
+    return isSetupFactoryReceiver(node.expression.expression);
+  }
   function isDataKey(key) {
     return ["context", "input", "output", "meta", "params"].includes(key);
   }
   function isNameMap(context) {
-    return context === "statesMap" || context === "transitionMap";
+    return context === "statesMap" || context === "transitionMap" || context === "implementationMap";
   }
   const machineDataCreators = /* @__PURE__ */ new Set([
     "assign",
@@ -3409,6 +3445,17 @@ function hasV6Syntax(source) {
     "spawnChild",
     "stopChild",
     "log"
+  ]);
+  const enqueueObjectMethods = /* @__PURE__ */ new Set([
+    "cancel",
+    "raise",
+    "spawn",
+    "emit",
+    "log",
+    "sendTo",
+    "stop",
+    "listen",
+    "subscribeTo"
   ]);
   function isMachineDataCreatorCall(node) {
     if (import_typescript2.default.isPropertyAccessExpression(node.expression)) {
@@ -3428,8 +3475,15 @@ function hasV6Syntax(source) {
   }
   function childSyntaxContext(parent, key) {
     if (parent === "data") return "data";
+    if (parent === "implementationMap") return "data";
     if (parent === "statesMap") return "config";
     if (parent === "transitionMap") return "transitionConfig";
+    if (parent === "setupConfig" && key !== null && ["actions", "guards", "actors", "delays"].includes(key)) {
+      return "implementationMap";
+    }
+    if (key !== null && ["entry", "exit", "actions", "guard", "cond", "src"].includes(key)) {
+      return "data";
+    }
     if (parent === "config" && key === "states") return "statesMap";
     if (parent === "config" && (key === "on" || key === "after")) {
       return "transitionMap";
@@ -3495,8 +3549,10 @@ function hasV6Syntax(source) {
         return;
       if (import_typescript2.default.isCallExpression(node2)) {
         const callee = node2.expression;
-        const receiver = import_typescript2.default.isPropertyAccessExpression(callee) ? callee.expression : callee;
-        if (import_typescript2.default.isIdentifier(receiver) && receiver.text === enqueueName) {
+        if (import_typescript2.default.isIdentifier(callee) && callee.text === enqueueName) {
+          callsEnqueue = true;
+        }
+        if (import_typescript2.default.isPropertyAccessExpression(callee) && import_typescript2.default.isIdentifier(callee.expression) && callee.expression.text === enqueueName && enqueueObjectMethods.has(callee.name.text)) {
           callsEnqueue = true;
         }
       }
@@ -3536,6 +3592,7 @@ function hasV6Syntax(source) {
     });
   }
   function isV6ConfigSyntax(key, expression, context) {
+    if (context === "implementationMap") return containsEnqueueAction(expression);
     if (context === "data" || isNameMap(context)) return false;
     if (isDataKey(key)) {
       return context === "transitionConfig" && key === "context";
@@ -3555,6 +3612,10 @@ function hasV6Syntax(source) {
   function visitSyntax(node, context = void 0) {
     if (found) return;
     if (import_typescript2.default.isCallExpression(node)) {
+      if (isProfileCreateMachineCall(node)) {
+        scanMachineCall(node);
+        return;
+      }
       if (import_typescript2.default.isPropertyAccessExpression(node.expression) && ["createStateConfig", "createInvoke"].includes(
         node.expression.name.text
       )) {
@@ -3625,31 +3686,36 @@ function hasV6Syntax(source) {
       (property) => import_typescript2.default.isSpreadAssignment(property) ? hasConfigProperty(property.expression, key, seen) : property.name && propName(property.name) === key
     );
   }
-  function visitMachineCalls(node) {
-    if (import_typescript2.default.isCallExpression(node) && isCreateMachineCall(node)) {
-      const factoryName = import_typescript2.default.isIdentifier(node.expression) ? node.expression.text : import_typescript2.default.isPropertyAccessExpression(node.expression) ? node.expression.name.text : void 0;
-      if (factoryName === "createMachineFromConfig" || factoryName === "machineFromJSON" || factoryName === "createFSM") {
+  function scanMachineCall(node) {
+    if (scannedMachineCalls.has(node)) return;
+    scannedMachineCalls.add(node);
+    const factoryName = import_typescript2.default.isIdentifier(node.expression) ? node.expression.text : import_typescript2.default.isPropertyAccessExpression(node.expression) ? node.expression.name.text : void 0;
+    if (factoryName === "createMachineFromConfig" || factoryName === "machineFromJSON" || factoryName === "createFSM") {
+      found = true;
+      return;
+    }
+    const config = node.arguments[0];
+    if (config) {
+      if (hasConfigProperty(config, "invariants") || hasConfigProperty(config, "schemas")) {
         found = true;
         return;
       }
-      const config = node.arguments[0];
-      if (config) {
-        if (hasConfigProperty(config, "invariants") || hasConfigProperty(config, "schemas")) {
-          found = true;
-          return;
-        }
-        visitSyntax(config, "config");
+      visitSyntax(config, "config");
+    }
+    for (const setupConfig of setupConfigExpressionsForCreateMachine(
+      node,
+      bindings
+    )) {
+      if (hasConfigProperty(setupConfig, "states") || hasConfigProperty(setupConfig, "schemas")) {
+        found = true;
+        return;
       }
-      for (const setupConfig of setupConfigExpressionsForCreateMachine(
-        node,
-        bindings
-      )) {
-        if (hasConfigProperty(setupConfig, "states") || hasConfigProperty(setupConfig, "schemas")) {
-          found = true;
-          return;
-        }
-        visitSyntax(setupConfig);
-      }
+      visitSyntax(setupConfig, "setupConfig");
+    }
+  }
+  function visitMachineCalls(node) {
+    if (import_typescript2.default.isCallExpression(node) && isCreateMachineCall(node)) {
+      scanMachineCall(node);
       return;
     }
     import_typescript2.default.forEachChild(node, visitMachineCalls);
