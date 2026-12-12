@@ -198,11 +198,25 @@ export function analyze(model) {
     for (let current = model.nodes.get(node.parentId); current; current = model.nodes.get(current.parentId)) list.push(current);
     return list;
   };
-  // Initial descent: the nodes XState enters by default under `node`.
+  // Initial descent: the nodes XState enters by default under `node`. A deep
+  // initial target overrides the initial transitions of the compound ancestors
+  // it passes through, but entering a parallel ancestor still starts its other
+  // regions by default.
   const defaultEntry = (node, out) => {
     if (node.type === 'compound') {
       const initial = model.nodes.get(node.initialId);
-      out.push(initial.id);
+      const path = [];
+      for (let current = initial; current.id !== node.id; current = model.nodes.get(current.parentId)) path.unshift(current);
+      for (const [index, current] of path.entries()) {
+        out.push(current.id);
+        const next = path[index + 1];
+        if (current.type === 'parallel' && next)
+          for (const region of current.children)
+            if (region.id !== next.id) {
+              out.push(region.id);
+              defaultEntry(region, out);
+            }
+      }
       defaultEntry(initial, out);
     } else if (node.type === 'parallel') {
       for (const child of node.children) out.push(child.id), defaultEntry(child, out);

@@ -282,6 +282,8 @@ function normalizeXGraph(graph) {
       rawType: node.data.type ?? null,
       history: node.data.history ?? false,
       initialId: node.data.initialId ?? null,
+      initialInput: node.data.initialInput,
+      initialById: node.data.initialId != null,
       children: [],
       entry: actions(node.data.entry, `node ${node.id} entry`),
       exit: actions(node.data.exit, `node ${node.id} exit`),
@@ -325,13 +327,25 @@ function normalizeXStateConfig(config) {
       typeof item === 'string' ? { type: item } : record(item) ? item : { type: String(item) },
     );
   const walk = (state, id, key, parentId) => {
+    const initialTarget = record(state.initial) ? state.initial.target : state.initial;
+    if (state.id != null && typeof state.id !== 'string') fail(`state ${id} id must be a string`);
+    if (record(state.initial)) {
+      const unsupported = Object.keys(state.initial).filter((key) => !['target', 'input', 'meta', 'description'].includes(key));
+      if (unsupported.length) fail(`initial transition of ${id} uses unsupported ${unsupported.join(', ')}`);
+    }
+    if (state.initial != null && (typeof initialTarget !== 'string' || initialTarget === ''))
+      fail(`initial target of ${id} must be a non-empty string`);
     const node = {
       id,
       key,
       parentId,
       rawType: state.type ?? null,
       history: state.type === 'history' ? state.history ?? 'shallow' : false,
-      initialId: state.initial != null ? `${id}.${state.initial}` : null,
+      initialId: null,
+      initialTarget: state.initial != null ? initialTarget : null,
+      initialInput: record(state.initial) ? state.initial.input : undefined,
+      initialById: typeof initialTarget === 'string' && initialTarget.startsWith('#'),
+      explicitStateId: state.id || null,
       children: [],
       entry: actions(state.entry),
       exit: actions(state.exit),
@@ -381,10 +395,29 @@ function normalizeXStateConfig(config) {
     if (target.startsWith('.')) return `${sourceId}${target}`;
     return parentId === null ? `${sourceId}.${target}` : `${parentId}.${target}`;
   };
-  const rootId = config.id ?? 'machine';
+  const rootId = config.id || 'machine';
   walk(config, rootId, rootId, null);
-  // `#id` targets referring to custom state ids are rare in configs the skill handles; a
-  // target that is not a known node fails closed below.
+  const xstateIds = new Map();
+  const defaultStateId = (id) => {
+    const path = id === rootId ? '' : id.slice(rootId.length + 1);
+    return config.id ? (path ? `${config.id}.${path}` : config.id) : path;
+  };
+  for (const node of nodes.values()) {
+    const xstateId = node.explicitStateId ?? defaultStateId(node.id);
+    if (xstateIds.has(xstateId)) fail(`duplicate state id ${xstateId}`);
+    xstateIds.set(xstateId, node.id);
+    delete node.explicitStateId;
+  }
+  const resolveStateId = (target) => {
+    const reference = target.slice(1);
+    return reference !== '' && xstateIds.has(reference) ? xstateIds.get(reference) : null;
+  };
+  for (const node of nodes.values()) {
+    if (node.initialTarget === null) continue;
+    node.initialId = node.initialById ? resolveStateId(node.initialTarget) : `${node.id}.${node.initialTarget}`;
+    if (node.initialId === null) fail(`initial ${node.initialTarget} is not a known state ID`);
+    delete node.initialTarget;
+  }
   return finishTree(nodes, edges, config.context ?? {});
 }
 
@@ -405,6 +438,11 @@ function finishTree(nodes, edges, initialContext = {}, implementations = {}) {
     for (const child of node.children) assignPath(child, [...prefix, child.key]);
   };
   assignPath(root, []);
+  const isDescendant = (ancestorId, targetId) => {
+    for (let parentId = nodes.get(targetId)?.parentId; parentId; parentId = nodes.get(parentId)?.parentId)
+      if (parentId === ancestorId) return true;
+    return false;
+  };
   for (const node of nodes.values()) {
     if (node.history) fail(`history states are not supported (${node.id})`);
     if (node.rawType === 'choice') fail(`choice pseudo-states are not supported (${node.id})`);
@@ -418,7 +456,10 @@ function finishTree(nodes, edges, initialContext = {}, implementations = {}) {
             : 'atomic';
     if (node.type === 'compound') {
       if (node.initialId === null) node.initialId = node.children[0].id;
-      if (!node.children.some((child) => child.id === node.initialId))
+      if (!nodes.has(node.initialId)) fail(`initial ${node.initialId} is not a known state`);
+      if (node.initialById) {
+        if (!isDescendant(node.id, node.initialId)) fail(`initial ${node.initialId} is not a descendant of ${node.id}`);
+      } else if (!node.children.some((child) => child.id === node.initialId))
         fail(`initial ${node.initialId} is not a child of ${node.id}`);
     }
   }
@@ -950,7 +991,16 @@ class Engine {
     if (root) config.context = ({ input }) => input;
     if (node.type === 'parallel') config.type = 'parallel';
     if (node.type === 'final') config.type = 'final';
-    if (node.type === 'compound') config.initial = this.xid.get(node.initialId);
+    if (node.type === 'compound') {
+      const target = this.xid.get(node.initialId);
+      config.initial =
+        node.initialById || node.initialInput !== undefined
+          ? {
+              target: node.initialById ? `#${target}` : target,
+              ...(node.initialInput !== undefined ? { input: node.initialInput } : {}),
+            }
+          : target;
+    }
     if (node.children.length) config.states = Object.fromEntries(node.children.map((child) => [this.xid.get(child.id), this.stateConfig(child)]));
     if (node.entry.length)
       config.entry = ({ context, event }) => {
@@ -1710,7 +1760,12 @@ function modelToXGraph(modelInput, model) {
     data: {
       key: node.key,
       ...(node.type === 'parallel' ? { type: 'parallel' } : node.type === 'final' ? { type: 'final' } : {}),
-      ...(node.type === 'compound' ? { initialId: node.initialId } : {}),
+      ...(node.type === 'compound'
+        ? {
+            initialId: node.initialId,
+            ...(node.initialInput !== undefined ? { initialInput: node.initialInput } : {}),
+          }
+        : {}),
     },
   }));
   const edges = model.edges.map((edge) => ({
