@@ -22,9 +22,11 @@ code.
   commit `0b46ec39`, not against the latest pstack release. A newer pstack
   release is not vendored until its delta is reviewed as described below.
 - **Local edits:** listed with their hashes in `scripts/engine/upstream.json`:
-  `frontends/spec.ts` and `ir.ts` expose loaded SANY module names, and
-  `pipeline.ts` returns resolved projection labels (metadata only).
-  Checker and verdict algorithms are unchanged.
+  `frontends/spec.ts` and `ir.ts` expose loaded SANY module names,
+  `pipeline.ts` returns resolved projection labels (metadata only), and
+  `worker.ts` imports views through an async module wrapper so primitive
+  evaluation failures are reported without Node's internal loader frame
+  (error reporting only). Checker and verdict algorithms are unchanged.
 
 | Statechart capability                                                                       | Stately coverage                                                                       |
 | ------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------- |
@@ -85,7 +87,7 @@ part maps to a stronger Stately workflow:
 
 `scripts/engine/upstream.json` records all 28 upstream runtime source hashes at
 the [exact upstream commit](https://github.com/cursor/plugins/tree/0b46ec399d55f2829e88822998f53b84944837d3/pstack/skills/statechart),
-plus the three local label/module-provenance adaptations. Record every future edit under
+plus the four local provenance and error-reporting adaptations. Record every future edit under
 `scripts/engine/` in `upstream.json` and in [Vendored engine version](#vendored-engine-version). Packaging omits unused legacy
 launchers and the development corpus; the owned runtime needs neither.
 

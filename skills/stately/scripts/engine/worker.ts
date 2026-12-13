@@ -9,11 +9,19 @@ import { check, messageOf } from "./run.ts";
 
 const [stage, specFile, configFile, viewFile] = process.argv.slice(2);
 
+const importView = async (file: string) => {
+  const url = pathToFileURL(path.resolve(file)).href;
+  // Node writes primitive synchronous module evaluation failures to stderr before import() rejects.
+  // Link the view into an async graph so this command reports the caught failure itself.
+  const wrapper = `await 0;\nimport * as view from ${JSON.stringify(url)};\nexport { view };\n`;
+  const wrapperFile = path.join(stage, "view-wrapper.mjs");
+  fs.writeFileSync(wrapperFile, wrapper);
+  const { view } = await import(pathToFileURL(wrapperFile).href);
+  return view;
+};
+
 try {
-  const view = checkView(
-    viewFile ? await import(pathToFileURL(path.resolve(viewFile)).href) : {},
-    inspect,
-  );
+  const view = checkView(viewFile ? await importView(viewFile) : {}, inspect);
   const { files, exit } = compile(await check(specFile, configFile), view);
   const draft = path.join(stage, "draft");
   fs.mkdirSync(draft);

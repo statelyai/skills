@@ -91,7 +91,9 @@
       "upstreamSha256": "5d5feff7d78204c828a8e30d531d23419234a81a7149dc3e48efb08dd770d6c1"
     },
     "worker.ts": {
-      "upstreamSha256": "1f18ed5ef806982e05e8a40fc217e88257700b28b63cb4acbd647872f85f782b"
+      "upstreamSha256": "1f18ed5ef806982e05e8a40fc217e88257700b28b63cb4acbd647872f85f782b",
+      "localSha256": "8f3080cc73b9596ccde29e130104042bb45bad52d8881993c389f9efae97a188",
+      "adaptation": "Import views through an async wrapper so thrown primitives are reported without Node's synchronous loader frame."
     }
   }
 }
