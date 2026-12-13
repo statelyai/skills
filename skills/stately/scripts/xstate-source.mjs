@@ -3385,17 +3385,41 @@ function typeCheckerFor(file) {
 function nodeContains(container, node) {
   return node.pos >= container.pos && node.end <= container.end;
 }
-function isModuleScopeDeclaration(declaration, file) {
-  if (import_typescript2.default.isModuleDeclaration(declaration)) return false;
-  for (let current = declaration.parent; current && current !== file; current = current.parent) {
-    if (import_typescript2.default.isFunctionLike(current) || import_typescript2.default.isBlock(current) || import_typescript2.default.isModuleBlock(current) || import_typescript2.default.isModuleDeclaration(current) || import_typescript2.default.isEnumDeclaration(current) || import_typescript2.default.isClassStaticBlockDeclaration(current)) {
+function isPreservedModuleScopeDeclaration(declaration, file) {
+  if (import_typescript2.default.isImportClause(declaration) || import_typescript2.default.isImportSpecifier(declaration) || import_typescript2.default.isNamespaceImport(declaration)) {
+    for (let current = declaration.parent; current; current = current.parent) {
+      if (import_typescript2.default.isImportDeclaration(current)) return current.parent === file;
+    }
+    return false;
+  }
+  if (import_typescript2.default.isVariableDeclaration(declaration)) {
+    const list = declaration.parent;
+    const statement = list?.parent;
+    return import_typescript2.default.isIdentifier(declaration.name) && Boolean(declaration.initializer) && import_typescript2.default.isVariableDeclarationList(list) && import_typescript2.default.isVariableStatement(statement) && statement.parent === file;
+  }
+  return (import_typescript2.default.isFunctionDeclaration(declaration) || import_typescript2.default.isClassDeclaration(declaration) || import_typescript2.default.isEnumDeclaration(declaration) || import_typescript2.default.isInterfaceDeclaration(declaration) || import_typescript2.default.isTypeAliasDeclaration(declaration)) && declaration.parent === file;
+}
+function isUninitializedMergedModuleVarDeclaration(declaration, declarations, file) {
+  if (!import_typescript2.default.isVariableDeclaration(declaration) || declaration.initializer || !import_typescript2.default.isIdentifier(declaration.name)) {
+    return false;
+  }
+  const list = declaration.parent;
+  const statement = list?.parent;
+  if (!import_typescript2.default.isVariableDeclarationList(list) || !import_typescript2.default.isVariableStatement(statement) || statement.parent !== file || list.flags & import_typescript2.default.NodeFlags.BlockScoped) {
+    return false;
+  }
+  const declarationName = declaration.name.text;
+  return declarations.some((other) => {
+    if (other === declaration || !import_typescript2.default.isVariableDeclaration(other) || !other.initializer || !import_typescript2.default.isIdentifier(other.name) || other.name.text !== declarationName) {
       return false;
     }
-  }
-  return true;
+    const otherList = other.parent;
+    const otherStatement = otherList?.parent;
+    return import_typescript2.default.isVariableDeclarationList(otherList) && import_typescript2.default.isVariableStatement(otherStatement) && otherStatement.parent === file && !(otherList.flags & import_typescript2.default.NodeFlags.BlockScoped);
+  });
 }
-function isLocalCaptureDeclaration(declaration, boundary, file) {
-  return !nodeContains(boundary, declaration) && !isModuleScopeDeclaration(declaration, file);
+function isLocalCaptureDeclaration(declaration, boundary, file, declarations) {
+  return !nodeContains(boundary, declaration) && !isPreservedModuleScopeDeclaration(declaration, file) && !isUninitializedMergedModuleVarDeclaration(declaration, declarations, file);
 }
 function hasLocalLexicalCapture(fn) {
   const file = fn.getSourceFile();
@@ -3404,9 +3428,14 @@ function hasLocalLexicalCapture(fn) {
   const visit = (node) => {
     if (captured) return;
     if (import_typescript2.default.isIdentifier(node) && canReplaceIdentifier(node)) {
-      const symbol = checker.getSymbolAtLocation(node);
+      const symbol = import_typescript2.default.isShorthandPropertyAssignment(node.parent) && node.parent.name === node ? checker.getShorthandAssignmentValueSymbol(node.parent) : checker.getSymbolAtLocation(node);
       if (symbol?.declarations?.some(
-        (declaration) => isLocalCaptureDeclaration(declaration, fn, file)
+        (declaration) => isLocalCaptureDeclaration(
+          declaration,
+          fn,
+          file,
+          symbol.declarations ?? []
+        )
       )) {
         captured = true;
         return;
@@ -3434,13 +3463,31 @@ function collectSourceImports(file) {
     if (!import_typescript2.default.isImportDeclaration(statement)) continue;
     const moduleSpecifier = statement.moduleSpecifier;
     if (!import_typescript2.default.isStringLiteral(moduleSpecifier)) continue;
+    const importAttributes = statement.attributes?.getText(file);
+    const sharedImportFields = {
+      ...importAttributes ? { importAttributes } : {}
+    };
+    const clauseTypeOnly = statement.importClause?.isTypeOnly ?? false;
+    const defaultImport = statement.importClause?.name;
+    if (defaultImport) {
+      imports.set(defaultImport.text, {
+        package: moduleSpecifier.text,
+        import: "default",
+        local: defaultImport.text,
+        importKind: "default",
+        ...sharedImportFields,
+        ...clauseTypeOnly ? { typeOnly: true } : {}
+      });
+    }
     const namedBindings = statement.importClause?.namedBindings;
     if (namedBindings && import_typescript2.default.isNamespaceImport(namedBindings)) {
       imports.set(namedBindings.name.text, {
         package: moduleSpecifier.text,
         import: "*",
         local: namedBindings.name.text,
-        importKind: "namespace"
+        importKind: "namespace",
+        ...sharedImportFields,
+        ...clauseTypeOnly ? { typeOnly: true } : {}
       });
       continue;
     }
@@ -3451,7 +3498,10 @@ function collectSourceImports(file) {
         package: moduleSpecifier.text,
         import: imported,
         local: imported === element.name.text ? void 0 : element.name.text,
-        importKind: "named"
+        importKind: "named",
+        ...sharedImportFields,
+        ...clauseTypeOnly || element.isTypeOnly ? { typeOnly: true } : {},
+        ...element.isTypeOnly ? { inlineType: true } : {}
       });
     }
   }
@@ -4008,6 +4058,9 @@ function sourceScopeForConfig(file, config, machineCall) {
   const bindings = collectBindings(file);
   const types = collectSchemaTypeBindings(file);
   const imports = collectSourceImports(file);
+  const importOrder = new Map(
+    [...imports.keys()].map((name, index) => [name, index])
+  );
   const declarations = /* @__PURE__ */ new Map();
   for (const [name, binding] of bindings) {
     if (import_typescript2.default.isFunctionDeclaration(binding)) declarations.set(name, [binding]);
@@ -4099,7 +4152,9 @@ function sourceScopeForConfig(file, config, machineCall) {
     ).sort((left, right) => left.pos - right.pos).map(
       (declaration) => import_typescript2.default.isVariableDeclaration(declaration) ? `${declaration.parent.flags & import_typescript2.default.NodeFlags.Const ? "const" : declaration.parent.flags & import_typescript2.default.NodeFlags.Let ? "let" : "var"} ${declaration.getText()};` : declaration.getText().replace(/^export\s+(default\s+)?/, "")
     ),
-    imports: [...neededImports.values()],
+    imports: [...neededImports.entries()].sort(
+      ([left], [right]) => (importOrder.get(left) ?? 0) - (importOrder.get(right) ?? 0)
+    ).map(([, imported]) => imported),
     ...referencesMachine && selectedDeclaration && import_typescript2.default.isIdentifier(selectedDeclaration.name) ? { machineBinding: selectedDeclaration.name.text } : {}
   };
 }
