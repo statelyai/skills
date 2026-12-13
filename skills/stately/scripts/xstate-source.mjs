@@ -509,7 +509,7 @@ function bindingNameContains(name, identifier) {
   );
 }
 function scopeBindsName(node, identifier) {
-  if ((import_typescript2.default.isArrowFunction(node) || import_typescript2.default.isFunctionExpression(node) || import_typescript2.default.isFunctionDeclaration(node)) && node.parameters.some(
+  if ((import_typescript2.default.isArrowFunction(node) || import_typescript2.default.isFunctionExpression(node) || import_typescript2.default.isFunctionDeclaration(node) || import_typescript2.default.isMethodDeclaration(node) || import_typescript2.default.isGetAccessorDeclaration(node) || import_typescript2.default.isSetAccessorDeclaration(node) || import_typescript2.default.isConstructorDeclaration(node)) && node.parameters.some(
     (parameter) => bindingNameContains(parameter.name, identifier)
   )) {
     return true;
@@ -2934,9 +2934,12 @@ function expressionToValue(expression, bindings, context = {}, depth = 0) {
     if (import_typescript2.default.isIdentifier(node)) {
       if (context.preserveActorReferences && context.actorImplementationMap)
         return inlineCodeExpression(node.text);
-      const binding = bindings.get(node.text);
+      const binding = scopedSourceBinding(node, node.text, bindings);
       if (binding) {
-        const code = import_typescript2.default.isFunctionDeclaration(binding) ? binding.getText() : unwrapExpression(binding).getText();
+        const unwrapped = import_typescript2.default.isFunctionDeclaration(binding) ? binding : unwrapExpression(binding);
+        if (isFunctionBinding(unwrapped) && hasLocalLexicalCapture(unwrapped))
+          return null;
+        const code = import_typescript2.default.isFunctionDeclaration(binding) ? binding.getText() : unwrapped.getText();
         return inlineCodeExpression(
           code,
           codeImportsForExpression(code, context.imports)
@@ -2944,6 +2947,8 @@ function expressionToValue(expression, bindings, context = {}, depth = 0) {
       }
       return void 0;
     }
+    if (isFunctionBinding(node) && hasLocalLexicalCapture(node))
+      return null;
     return inlineCodeExpression(
       node.getText(),
       codeImportsForExpression(node.getText(), context.imports)
@@ -3302,6 +3307,83 @@ function collectBindings(file) {
   }
   return bindings;
 }
+function scopedSourceBinding(reference, identifier, bindings) {
+  for (let scope = reference.parent; scope; scope = scope.parent) {
+    if (import_typescript2.default.isFunctionLike(scope) && scope.parameters.some(
+      (parameter) => bindingNameContains(parameter.name, identifier)
+    )) {
+      return void 0;
+    }
+    if (import_typescript2.default.isCatchClause(scope) && scope.variableDeclaration) {
+      if (bindingNameContains(scope.variableDeclaration.name, identifier)) {
+        return void 0;
+      }
+    }
+    if (import_typescript2.default.isBlock(scope)) {
+      for (const statement of scope.statements) {
+        if (import_typescript2.default.isVariableStatement(statement)) {
+          for (const declaration of statement.declarationList.declarations) {
+            if (!bindingNameContains(declaration.name, identifier)) continue;
+            if (!import_typescript2.default.isIdentifier(declaration.name)) return void 0;
+            return declaration.initializer;
+          }
+        }
+        if (import_typescript2.default.isFunctionDeclaration(statement) && statement.name?.text === identifier) {
+          return statement;
+        }
+      }
+    }
+    if ((import_typescript2.default.isForStatement(scope) || import_typescript2.default.isForInStatement(scope) || import_typescript2.default.isForOfStatement(scope)) && scope.initializer && import_typescript2.default.isVariableDeclarationList(scope.initializer)) {
+      for (const declaration of scope.initializer.declarations) {
+        if (!bindingNameContains(declaration.name, identifier)) continue;
+        if (!import_typescript2.default.isIdentifier(declaration.name)) return void 0;
+        return declaration.initializer;
+      }
+    }
+  }
+  return bindings.get(identifier);
+}
+function scopeBindsLexicalName(node, identifier) {
+  if (scopeBindsName(node, identifier)) return true;
+  return import_typescript2.default.isBlock(node) && node.statements.some(
+    (statement) => (import_typescript2.default.isClassDeclaration(statement) || import_typescript2.default.isEnumDeclaration(statement) || import_typescript2.default.isTypeAliasDeclaration(statement) || import_typescript2.default.isInterfaceDeclaration(statement)) && statement.name?.text === identifier
+  );
+}
+function isLexicallyShadowedWithinExpression(node, expression) {
+  let ancestor = node.parent;
+  while (ancestor && ancestor !== expression.parent) {
+    if (scopeBindsLexicalName(ancestor, node.text)) return true;
+    ancestor = ancestor.parent;
+  }
+  return false;
+}
+function isBoundOutsideFunction(reference, boundary) {
+  let outside = false;
+  for (let scope = reference.parent; scope; scope = scope.parent) {
+    if (scope === boundary) {
+      outside = true;
+      continue;
+    }
+    if (!outside) continue;
+    if (scopeBindsLexicalName(scope, reference.text)) return true;
+    if (import_typescript2.default.isSourceFile(scope)) return false;
+  }
+  return false;
+}
+function hasLocalLexicalCapture(fn) {
+  let captured = false;
+  const visit = (node) => {
+    if (captured) return;
+    const selfContainedRecursiveReference = import_typescript2.default.isIdentifier(node) && (import_typescript2.default.isFunctionDeclaration(fn) || import_typescript2.default.isFunctionExpression(fn)) && fn.name?.text === node.text && !isLexicallyShadowedWithinExpression(node, fn);
+    if (import_typescript2.default.isIdentifier(node) && canReplaceIdentifier(node) && !selfContainedRecursiveReference && !isLexicallyShadowedWithinExpression(node, fn) && isBoundOutsideFunction(node, fn)) {
+      captured = true;
+      return;
+    }
+    import_typescript2.default.forEachChild(node, visit);
+  };
+  visit(fn);
+  return captured;
+}
 function collectSchemaTypeBindings(file) {
   const bindings = /* @__PURE__ */ new Map();
   for (const statement of file.statements) {
@@ -3380,10 +3462,10 @@ function setupConfigExpressionsForCreateMachine(node, bindings) {
   const imports = collectSourceImports(node.getSourceFile());
   const findSetupConfigs = (value, seen = /* @__PURE__ */ new Set()) => {
     const receiver = unwrapExpression(value);
+    if (seen.has(receiver)) return [];
+    seen.add(receiver);
     if (import_typescript2.default.isIdentifier(receiver)) {
-      if (seen.has(receiver.text)) return [];
-      seen.add(receiver.text);
-      const binding = bindings.get(receiver.text);
+      const binding = scopedSourceBinding(receiver, receiver.text, bindings);
       return binding && !import_typescript2.default.isFunctionDeclaration(binding) ? findSetupConfigs(binding, seen) : [];
     }
     if (!import_typescript2.default.isCallExpression(receiver)) return [];
@@ -3410,12 +3492,12 @@ function hasV6Syntax(source) {
     const receiver = unwrapExpression(value);
     if (import_typescript2.default.isIdentifier(receiver)) {
       const imported = imports.get(receiver.text);
-      if (imported?.importKind === "namespace" && imported.package.includes("xstate")) {
+      if (imported?.importKind === "namespace" && imported.package.includes("xstate") && !isShadowedWithinExpression(receiver, receiver.getSourceFile())) {
         return true;
       }
-      if (seen.has(receiver.text)) return false;
-      seen.add(receiver.text);
-      const binding = bindings.get(receiver.text);
+      if (seen.has(receiver)) return false;
+      seen.add(receiver);
+      const binding = scopedSourceBinding(receiver, receiver.text, bindings);
       return Boolean(
         binding && !import_typescript2.default.isFunctionDeclaration(binding) && isSetupFactoryReceiver(binding, seen)
       );
@@ -3531,7 +3613,7 @@ function hasV6Syntax(source) {
     seen.add(expression);
     const node = import_typescript2.default.isFunctionDeclaration(expression) ? expression : unwrapExpression(expression);
     if (import_typescript2.default.isIdentifier(node)) {
-      const binding = bindings.get(node.text);
+      const binding = scopedSourceBinding(node, node.text, bindings);
       return binding ? containsEnqueueAction(binding, seen) : false;
     }
     if (import_typescript2.default.isArrayLiteralExpression(node)) {
@@ -3543,16 +3625,29 @@ function hasV6Syntax(source) {
     const enqueue = node.parameters[1]?.name;
     if (!enqueue || !import_typescript2.default.isIdentifier(enqueue) || !node.body) return false;
     const enqueueName = enqueue.text;
+    const scanNestedCallbacks = enqueueName === "enqueue" || enqueueName === "enq";
+    const boundaryNode = node;
     let callsEnqueue = false;
+    function isShadowedBeforeBoundary(reference, boundary) {
+      for (let scope = reference.parent; scope && scope !== boundary; scope = scope.parent) {
+        if (import_typescript2.default.isFunctionLike(scope) && scope.parameters.some(
+          (parameter) => bindingNameContains(parameter.name, reference.text)
+        ) || scopeBindsName(scope, reference.text)) {
+          return true;
+        }
+      }
+      return false;
+    }
     function visit(node2) {
-      if (import_typescript2.default.isArrowFunction(node2) || import_typescript2.default.isFunctionExpression(node2) || import_typescript2.default.isFunctionDeclaration(node2))
+      if (!scanNestedCallbacks && node2 !== boundaryNode.body && import_typescript2.default.isFunctionLike(node2)) {
         return;
+      }
       if (import_typescript2.default.isCallExpression(node2)) {
         const callee = node2.expression;
-        if (import_typescript2.default.isIdentifier(callee) && callee.text === enqueueName) {
+        if (import_typescript2.default.isIdentifier(callee) && callee.text === enqueueName && !isShadowedBeforeBoundary(callee, boundaryNode)) {
           callsEnqueue = true;
         }
-        if (import_typescript2.default.isPropertyAccessExpression(callee) && import_typescript2.default.isIdentifier(callee.expression) && callee.expression.text === enqueueName && enqueueObjectMethods.has(callee.name.text)) {
+        if (import_typescript2.default.isPropertyAccessExpression(callee) && import_typescript2.default.isIdentifier(callee.expression) && callee.expression.text === enqueueName && enqueueObjectMethods.has(callee.name.text) && !isShadowedBeforeBoundary(callee.expression, boundaryNode)) {
           callsEnqueue = true;
         }
       }
