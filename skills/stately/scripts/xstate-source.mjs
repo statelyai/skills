@@ -493,6 +493,7 @@ function canReplaceIdentifier(node) {
   const parent = node.parent;
   if (import_typescript2.default.isPropertyAccessExpression(parent) && parent.name === node)
     return false;
+  if (import_typescript2.default.isQualifiedName(parent) && parent.right === node) return false;
   if (import_typescript2.default.isPropertyAssignment(parent) && parent.name === node) return false;
   if (import_typescript2.default.isMethodDeclaration(parent) && parent.name === node) return false;
   if ((import_typescript2.default.isPropertySignature(parent) || import_typescript2.default.isPropertyDeclaration(parent) || import_typescript2.default.isMethodSignature(parent) || import_typescript2.default.isGetAccessorDeclaration(parent) || import_typescript2.default.isSetAccessorDeclaration(parent) || import_typescript2.default.isEnumMember(parent)) && parent.name === node)
@@ -508,8 +509,11 @@ function bindingNameContains(name, identifier) {
     (element) => import_typescript2.default.isBindingElement(element) && bindingNameContains(element.name, identifier)
   );
 }
+function isParameterBindingScope(node) {
+  return import_typescript2.default.isArrowFunction(node) || import_typescript2.default.isFunctionExpression(node) || import_typescript2.default.isFunctionDeclaration(node) || import_typescript2.default.isMethodDeclaration(node) || import_typescript2.default.isGetAccessorDeclaration(node) || import_typescript2.default.isSetAccessorDeclaration(node) || import_typescript2.default.isConstructorDeclaration(node);
+}
 function scopeBindsName(node, identifier) {
-  if ((import_typescript2.default.isArrowFunction(node) || import_typescript2.default.isFunctionExpression(node) || import_typescript2.default.isFunctionDeclaration(node) || import_typescript2.default.isMethodDeclaration(node) || import_typescript2.default.isGetAccessorDeclaration(node) || import_typescript2.default.isSetAccessorDeclaration(node) || import_typescript2.default.isConstructorDeclaration(node)) && node.parameters.some(
+  if (isParameterBindingScope(node) && node.parameters.some(
     (parameter) => bindingNameContains(parameter.name, identifier)
   )) {
     return true;
@@ -534,10 +538,18 @@ function scopeBindsName(node, identifier) {
   }
   return false;
 }
+function scopeBindsNameInChild(scope, child, identifier) {
+  if (isParameterBindingScope(scope) && "name" in scope && scope.name === child) {
+    return false;
+  }
+  return scopeBindsName(scope, identifier);
+}
 function isShadowedWithinExpression(node, expression) {
+  let child = node;
   let ancestor = node.parent;
   while (ancestor && ancestor !== expression.parent) {
-    if (scopeBindsName(ancestor, node.text)) return true;
+    if (scopeBindsNameInChild(ancestor, child, node.text)) return true;
+    child = ancestor;
     ancestor = ancestor.parent;
   }
   return false;
@@ -3343,41 +3355,62 @@ function scopedSourceBinding(reference, identifier, bindings) {
   }
   return bindings.get(identifier);
 }
-function scopeBindsLexicalName(node, identifier) {
-  if (scopeBindsName(node, identifier)) return true;
-  return import_typescript2.default.isBlock(node) && node.statements.some(
-    (statement) => (import_typescript2.default.isClassDeclaration(statement) || import_typescript2.default.isEnumDeclaration(statement) || import_typescript2.default.isTypeAliasDeclaration(statement) || import_typescript2.default.isInterfaceDeclaration(statement)) && statement.name?.text === identifier
-  );
+var sourceFileCheckers = /* @__PURE__ */ new WeakMap();
+function typeCheckerFor(file) {
+  const cached = sourceFileCheckers.get(file);
+  if (cached) return cached;
+  const options = {
+    noLib: true,
+    noResolve: true,
+    strict: true,
+    target: file.languageVersion
+  };
+  const host = {
+    fileExists: (name) => name === file.fileName,
+    readFile: (name) => name === file.fileName ? file.text : void 0,
+    getSourceFile: (name) => name === file.fileName ? file : void 0,
+    writeFile: () => void 0,
+    getCurrentDirectory: () => "",
+    getDirectories: () => [],
+    directoryExists: () => true,
+    getCanonicalFileName: (name) => name,
+    useCaseSensitiveFileNames: () => true,
+    getNewLine: () => "\n",
+    getDefaultLibFileName: () => "lib.d.ts"
+  };
+  const checker = import_typescript2.default.createProgram([file.fileName], options, host).getTypeChecker();
+  sourceFileCheckers.set(file, checker);
+  return checker;
 }
-function isLexicallyShadowedWithinExpression(node, expression) {
-  let ancestor = node.parent;
-  while (ancestor && ancestor !== expression.parent) {
-    if (scopeBindsLexicalName(ancestor, node.text)) return true;
-    ancestor = ancestor.parent;
-  }
-  return false;
+function nodeContains(container, node) {
+  return node.pos >= container.pos && node.end <= container.end;
 }
-function isBoundOutsideFunction(reference, boundary) {
-  let outside = false;
-  for (let scope = reference.parent; scope; scope = scope.parent) {
-    if (scope === boundary) {
-      outside = true;
-      continue;
+function isModuleScopeDeclaration(declaration, file) {
+  if (import_typescript2.default.isModuleDeclaration(declaration)) return false;
+  for (let current = declaration.parent; current && current !== file; current = current.parent) {
+    if (import_typescript2.default.isFunctionLike(current) || import_typescript2.default.isBlock(current) || import_typescript2.default.isModuleBlock(current) || import_typescript2.default.isModuleDeclaration(current) || import_typescript2.default.isEnumDeclaration(current) || import_typescript2.default.isClassStaticBlockDeclaration(current)) {
+      return false;
     }
-    if (!outside) continue;
-    if (scopeBindsLexicalName(scope, reference.text)) return true;
-    if (import_typescript2.default.isSourceFile(scope)) return false;
   }
-  return false;
+  return true;
+}
+function isLocalCaptureDeclaration(declaration, boundary, file) {
+  return !nodeContains(boundary, declaration) && !isModuleScopeDeclaration(declaration, file);
 }
 function hasLocalLexicalCapture(fn) {
+  const file = fn.getSourceFile();
+  const checker = typeCheckerFor(file);
   let captured = false;
   const visit = (node) => {
     if (captured) return;
-    const selfContainedRecursiveReference = import_typescript2.default.isIdentifier(node) && (import_typescript2.default.isFunctionDeclaration(fn) || import_typescript2.default.isFunctionExpression(fn)) && fn.name?.text === node.text && !isLexicallyShadowedWithinExpression(node, fn);
-    if (import_typescript2.default.isIdentifier(node) && canReplaceIdentifier(node) && !selfContainedRecursiveReference && !isLexicallyShadowedWithinExpression(node, fn) && isBoundOutsideFunction(node, fn)) {
-      captured = true;
-      return;
+    if (import_typescript2.default.isIdentifier(node) && canReplaceIdentifier(node)) {
+      const symbol = checker.getSymbolAtLocation(node);
+      if (symbol?.declarations?.some(
+        (declaration) => isLocalCaptureDeclaration(declaration, fn, file)
+      )) {
+        captured = true;
+        return;
+      }
     }
     import_typescript2.default.forEachChild(node, visit);
   };
