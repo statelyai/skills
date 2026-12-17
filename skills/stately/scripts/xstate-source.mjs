@@ -380,6 +380,10 @@ function containsCodeExpression(value, seen = /* @__PURE__ */ new WeakSet()) {
 // packages/graph-tools/src/jsonSchemaToTSType.ts
 var BIGINT_SCHEMA = { tsType: "bigint" };
 
+// packages/graph-tools/src/uniqueItemsSchema.ts
+var UNIQUE_ITEMS_MESSAGE = "Array items must be unique";
+var UNIQUE_ITEMS_PARAMS = { jsonSchemaKeyword: "uniqueItems" };
+
 // packages/graph-tools/src/xstateMeta.ts
 var XSTATE_V6_FN_TRANSITION_META = "@statelyai.xstate.v6.fnTransition";
 var XSTATE_V6_FN_SOURCE_META = "@statelyai.xstate.v6.fnSource";
@@ -957,6 +961,54 @@ function schemaChainIncludes(node, name) {
   }
   return false;
 }
+function objectLiteralProperty(node, name) {
+  if (!import_typescript2.default.isObjectLiteralExpression(node)) return null;
+  for (const property of node.properties) {
+    if (import_typescript2.default.isPropertyAssignment(property) && propName(property.name) === name) {
+      return property.initializer;
+    }
+  }
+  return null;
+}
+function objectLiteralStringProperty(node, name) {
+  const value = objectLiteralProperty(node, name);
+  if (!value || !import_typescript2.default.isStringLiteral(value) && !import_typescript2.default.isNoSubstitutionTemplateLiteral(value))
+    return null;
+  return value.text;
+}
+function uniqueItemsPipeSchema(value, bindings, imports, requireObject) {
+  if (value.arguments.length !== 1) return null;
+  if (!import_typescript2.default.isPropertyAccessExpression(value.expression)) return null;
+  const refinementCall = unwrapExpression2(value.expression.expression);
+  if (!import_typescript2.default.isCallExpression(refinementCall) || !import_typescript2.default.isPropertyAccessExpression(refinementCall.expression) || refinementCall.expression.name.text !== "refine" || refinementCall.arguments.length !== 2)
+    return null;
+  const refinement = refinementCall.arguments[0];
+  const options = refinementCall.arguments[1];
+  if (!refinement || !options) return null;
+  if (!import_typescript2.default.isArrowFunction(unwrapExpression2(refinement))) return null;
+  const optionsObject = unwrapExpression2(options);
+  if (objectLiteralStringProperty(optionsObject, "message") !== UNIQUE_ITEMS_MESSAGE)
+    return null;
+  const params = objectLiteralProperty(optionsObject, "params");
+  if (!params || objectLiteralStringProperty(params, "jsonSchemaKeyword") !== UNIQUE_ITEMS_PARAMS.jsonSchemaKeyword)
+    return null;
+  const unknownSchema = schemaExpressionToValue(
+    refinementCall.expression.expression,
+    bindings,
+    imports
+  );
+  if (unknownSchema !== true) return null;
+  const schema = schemaExpressionToValue(
+    value.arguments[0],
+    bindings,
+    imports,
+    requireObject
+  );
+  if (schema === null) return null;
+  if (schema === true) return { uniqueItems: true };
+  if (schema === false) return false;
+  return { ...schema, uniqueItems: true };
+}
 function schemaExpressionToValue(node, bindings, imports, requireObject = false) {
   const typed = typesCallSchema(node, bindings, imports);
   if (typed !== null) {
@@ -968,6 +1020,15 @@ function schemaExpressionToValue(node, bindings, imports, requireObject = false)
     return null;
   const { expression: receiver, name } = value.expression;
   if (import_typescript2.default.isCallExpression(unwrapExpression2(receiver))) {
+    if (name.text === "pipe") {
+      const uniqueItemsSchema = uniqueItemsPipeSchema(
+        value,
+        bindings,
+        imports,
+        requireObject
+      );
+      if (uniqueItemsSchema !== null) return uniqueItemsSchema;
+    }
     const schema = schemaExpressionToValue(
       receiver,
       bindings,
