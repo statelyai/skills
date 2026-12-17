@@ -2,7 +2,9 @@
 
 Four existing open-source apps, instrumented with this workflow without
 changing their behavior. Each shows the plan table, where the hooks went, and
-what the inspector drew.
+what the inspector drew. They were built before `@statelyai/sdk/connect` and
+`statelyai inspect`: each hand-written inspection module would now be a
+`connect()` call, and each local relay a single `statelyai inspect`.
 
 ## TodoMVC (vanilla JavaScript, browser only)
 

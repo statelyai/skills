@@ -1,4 +1,4 @@
 interface:
   display_name: 'Stately Inspect'
-  short_description: 'Watch any app run as live, inferred state charts'
-  default_prompt: "Use $inspect-app to add Stately inspection to this app, show me the plan first, then run it and check the charts."
+  short_description: 'Connect any app and watch it run as live state charts'
+  default_prompt: "Use $inspect-app to connect this app to Stately live inspection, show me the plan first, then run it and check the charts."
