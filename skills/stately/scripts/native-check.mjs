@@ -362,6 +362,7 @@ function normalizeXStateConfig(config) {
           id: `${id}:${eventType}:${order}`,
           sourceId: id,
           targetIds: targets.map((target) => resolveTarget(target, id, parentId)),
+          byIdTargets: targets.map((target) => (typeof target === 'string' && target.startsWith('#') ? target : null)),
           eventType,
           authoredMatches: record(transition.matches) ? transition.matches : null,
           guard:
@@ -412,6 +413,15 @@ function normalizeXStateConfig(config) {
     const reference = target.slice(1);
     return reference !== '' && xstateIds.has(reference) ? xstateIds.get(reference) : null;
   };
+  // `#id` targets name a state id (explicit `id`, or the default dotted path),
+  // like XState; the path guess above only covers the default form.
+  for (const edge of edges) {
+    edge.targetIds = edge.targetIds.map((target, index) => {
+      const byId = edge.byIdTargets[index];
+      return (byId && resolveStateId(byId)) ?? target;
+    });
+    delete edge.byIdTargets;
+  }
   for (const node of nodes.values()) {
     if (node.initialTarget === null) continue;
     node.initialId = node.initialById ? resolveStateId(node.initialTarget) : `${node.id}.${node.initialTarget}`;

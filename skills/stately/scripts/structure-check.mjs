@@ -14,7 +14,7 @@ export const STRUCTURAL_LIMITS = { maxStates: 5000, timeoutMs: 5000 };
  */
 const DROPPED_STATE_FIELDS = new Set(['entry', 'exit', 'context', 'guards', 'actors', 'delays', 'schemas', 'meta', 'data', 'timeout']);
 const DROPPED_TRANSITION_FIELDS = new Set(['actions', 'meta']);
-function structuralConfig(config) {
+export function structuralConfig(config) {
   let guards = 0;
   let computedTargets = 0;
   let timeouts = 0;
