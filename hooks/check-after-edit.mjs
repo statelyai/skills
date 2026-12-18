@@ -4,8 +4,25 @@
 // (application code never runs), checks it, and hands the result back to the
 // agent: v6 syntax errors, dead ends, unreachable states, and the rules in a
 // FILE.rules.json beside the source. Set STATELY_AFTER_EDIT_CHECK=0 to turn it off.
-import { existsSync, realpathSync, writeFileSync } from 'node:fs';
-import { isAbsolute, resolve } from 'node:path';
+//
+// Agents also write files through the shell (`cat > machine.ts <<EOF`), which
+// no edit hook sees. So the same script answers SessionStart (records when the
+// session began) and Stop (checks machine files changed since then that no
+// edit hook already checked in their current form).
+import { createHash } from 'node:crypto';
+import {
+  chmodSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const SOURCE_EXTENSIONS = ['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs'];
@@ -37,6 +54,9 @@ export function editedFiles(payload) {
     else if (value && typeof value === 'object') for (const [field, item] of Object.entries(value)) visit(item, field);
   };
   visit(payload.tool_input);
+  // Claude Code's Bash tool: files the command writes through the shell.
+  if (payload.tool_name === 'Bash' && typeof payload.tool_input?.command === 'string')
+    for (const file of shellWriteTargets(payload.tool_input.command)) add(file);
   // An edited rules file rechecks the machine beside it.
   for (const file of [...found]) {
     const stem = /^(.*?)(?:\.[^./\\]+)?\.rules\.json$/.exec(file)?.[1];
@@ -44,6 +64,26 @@ export function editedFiles(payload) {
     for (const extension of SOURCE_EXTENSIONS) if (existsSync(stem + extension)) found.add(stem + extension);
   }
   return { cwd, files: [...found].filter((file) => existsSync(file)) };
+}
+
+/**
+ * Files a shell command writes: `>` and `>>` redirects (heredocs included),
+ * `tee`, and in-place `sed -i` / `perl -pi` edits. Paths that do not exist or
+ * cannot define a machine are dropped later, so a stray match is harmless.
+ */
+export function shellWriteTargets(command) {
+  const targets = [];
+  const word = `(?:"([^"]+)"|'([^']+)'|([^\\s'"\`;&|<>()]+))`;
+  const pick = (match) => match[1] ?? match[2] ?? match[3];
+  for (const match of command.matchAll(new RegExp(`(?:^|[^<>&=\\-\\d])\\d?>>?\\|?\\s*${word}`, 'gm')))
+    targets.push(pick(match));
+  for (const match of command.matchAll(new RegExp(`\\btee\\s+(?:-a\\s+)?${word}`, 'g'))) targets.push(pick(match));
+  for (const segment of command.split(/\n|;|&&|\|\|/)) {
+    if (!/\b(?:sed\s+-i|perl\s+-p?i)/.test(segment)) continue;
+    const last = segment.trim().split(/\s+/).at(-1)?.replace(/^['"]|['"]$/g, '');
+    if (last) targets.push(last);
+  }
+  return targets.filter((target) => !target.startsWith('/dev/'));
 }
 
 /** The JSON each host reads back from a post-edit hook. */
@@ -57,23 +97,178 @@ export function hookOutput(payload, text, problems) {
   return problems && !codex ? { decision: 'block', reason: text } : context;
 }
 
-export async function run(input) {
-  if (process.env.STATELY_AFTER_EDIT_CHECK === '0') return undefined;
-  const payload = JSON.parse(input || '{}');
-  const { cwd, files } = editedFiles(payload);
-  const { mayDefineMachine, checkSourceFile, formatSourceReport } = await import(
-    '../skills/stately/scripts/source-check.mjs'
-  );
-  const candidates = files.filter((file) => mayDefineMachine(file));
+// Directories a Stop scan never enters, and how much of a tree it reads.
+const SKIP_DIRECTORIES = new Set(['node_modules', 'dist', 'build', 'out', 'coverage', 'vendor']);
+const MAX_SCANNED_ENTRIES = 20_000;
+const MAX_STOP_FILES = 20;
+
+/** Per-session state: when it started and the file versions already checked. */
+export function sessionStatePath(payload) {
+  const key = String(payload.session_id ?? payload.conversation_id ?? payload.cwd ?? process.cwd());
+  const id = createHash('sha256').update(key).digest('hex').slice(0, 24);
+  const directory = process.env.STATELY_HOOK_STATE_DIR ?? join(tmpdir(), 'stately-after-edit');
+  return join(directory, `${id}.json`);
+}
+
+// State lives in a per-user folder: created 0700, refused if another user owns
+// it or it is a symlink, and each file is written 0600.
+function stateDirectory(payload) {
+  const directory = join(sessionStatePath(payload), '..');
+  mkdirSync(directory, { recursive: true, mode: 0o700 });
+  const stat = lstatSync(directory);
+  const uid = process.getuid?.();
+  if (!stat.isDirectory() || (uid !== undefined && stat.uid !== uid)) return undefined;
+  if (uid !== undefined && (stat.mode & 0o077) !== 0) chmodSync(directory, 0o700);
+  return directory;
+}
+
+function readState(payload) {
+  try {
+    if (!stateDirectory(payload)) return undefined;
+    return JSON.parse(readFileSync(sessionStatePath(payload), 'utf8'));
+  } catch {
+    return undefined;
+  }
+}
+
+function writeState(payload, state) {
+  if (!stateDirectory(payload)) return;
+  writeFileSync(sessionStatePath(payload), JSON.stringify(state), { mode: 0o600 });
+}
+
+function stamp(file) {
+  try {
+    const stat = statSync(file);
+    return `${stat.mtimeMs}:${stat.size}`;
+  } catch {
+    return '-';
+  }
+}
+
+/** Rules files beside a machine source: FILE.rules.json and FILE.<machineId>.rules.json. */
+function rulesFiles(file) {
+  const stem = file.replace(/\.[^./\\]+$/, '');
+  const base = basename(stem);
+  try {
+    return readdirSync(dirname(file))
+      .filter((name) => name === `${base}.rules.json` || (name.startsWith(`${base}.`) && name.endsWith('.rules.json')))
+      .sort()
+      .map((name) => join(dirname(file), name));
+  } catch {
+    return [];
+  }
+}
+
+/** A source file's checked version: its own stamp plus its rules files'. */
+function version(file) {
+  return [file, ...rulesFiles(file)].map((entry) => `${basename(entry)}=${stamp(entry)}`).join('|');
+}
+
+/** Records the versions checked (or found to hold no machine), so Stop does not read or report them twice. */
+function remember(payload, files) {
+  const state = readState(payload);
+  if (!state) return;
+  for (const file of files) state.checked[file] = version(file);
+  writeState(payload, state);
+}
+
+/** Source files under `root` changed at or after `since` (ms), directly or through a rules file beside them. */
+export function changedSourceFiles(root, since) {
+  const found = new Set();
+  const pending = [root];
+  let seen = 0;
+  const changed = (path) => {
+    try {
+      return statSync(path).mtimeMs >= since;
+    } catch {
+      return false; // Removed while scanning.
+    }
+  };
+  while (pending.length && seen < MAX_SCANNED_ENTRIES) {
+    const directory = pending.pop();
+    let entries;
+    try {
+      entries = readdirSync(directory, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (++seen > MAX_SCANNED_ENTRIES) break;
+      if (entry.name.startsWith('.')) continue;
+      const path = join(directory, entry.name);
+      if (entry.isDirectory()) {
+        if (!SKIP_DIRECTORIES.has(entry.name)) pending.push(path);
+      } else if (!entry.isFile()) {
+        continue;
+      } else if (SOURCE_EXTENSIONS.some((extension) => entry.name.endsWith(extension))) {
+        if (changed(path)) found.add(path);
+      } else if (entry.name.endsWith('.rules.json') && changed(path)) {
+        // A changed rules file rechecks the machine beside it.
+        const stem = /^(.*?)(?:\.[^./\\]+)?\.rules\.json$/.exec(path)?.[1];
+        for (const extension of SOURCE_EXTENSIONS) if (stem && existsSync(stem + extension)) found.add(stem + extension);
+      }
+    }
+  }
+  return [...found].sort();
+}
+
+async function checkFiles(payload, cwd, candidates) {
+  const { checkSourceFile, formatSourceReport } = await import('../skills/stately/scripts/source-check.mjs');
   if (!candidates.length) return undefined;
   // Evals record that the hook ran on a machine file.
   if (process.env.STATELY_HOOK_MARKER) writeFileSync(process.env.STATELY_HOOK_MARKER, '');
   const reports = [];
   for (const file of candidates) reports.push(await checkSourceFile(file, { cwd }));
+  remember(payload, candidates);
   const text = formatSourceReport(reports);
   if (!text) return undefined;
   const problems = reports.reduce((sum, report) => sum + report.problems, 0);
-  return hookOutput(payload, problems ? `${text}\n${FOOTER}` : text, problems);
+  return { text: problems ? `${text}\n${FOOTER}` : text, problems };
+}
+
+async function onStop(payload) {
+  const state = readState(payload);
+  if (!state) return undefined;
+  const cwd = typeof payload.cwd === 'string' ? payload.cwd : process.cwd();
+  const { mayDefineMachine } = await import('../skills/stately/scripts/source-check.mjs');
+  const unseen = changedSourceFiles(cwd, state.start).filter((file) => state.checked[file] !== version(file));
+  // Read each changed file once: files without a machine are remembered too,
+  // so they never crowd machines out of the per-Stop limit on later turns.
+  const machines = [];
+  const plain = [];
+  for (const file of unseen) {
+    let text;
+    try {
+      text = readFileSync(file, 'utf8');
+    } catch {
+      continue;
+    }
+    (mayDefineMachine(file, text) ? machines : plain).push(file);
+  }
+  remember(payload, plain);
+  const result = await checkFiles(payload, cwd, machines.slice(0, MAX_STOP_FILES));
+  // Report problems once; a second Stop in the same turn always lets the agent
+  // finish. Codex turns a Stop hook's reason into a new user prompt, so there
+  // the findings (which quote names from the repository) are never sent.
+  const codex = payload.turn_id !== undefined;
+  if (!result?.problems || payload.stop_hook_active || codex) return undefined;
+  return { decision: 'block', reason: result.text };
+}
+
+export async function run(input) {
+  if (process.env.STATELY_AFTER_EDIT_CHECK === '0') return undefined;
+  const payload = JSON.parse(input || '{}');
+  const event = payload.hook_event_name;
+  if (event === 'SessionStart') {
+    if (!readState(payload)) writeState(payload, { start: Date.now(), checked: {} });
+    return undefined;
+  }
+  if (event === 'Stop') return onStop(payload);
+  const { cwd, files } = editedFiles(payload);
+  if (!files.length) return undefined;
+  const { mayDefineMachine } = await import('../skills/stately/scripts/source-check.mjs');
+  const result = await checkFiles(payload, cwd, files.filter((file) => mayDefineMachine(file)));
+  return result && hookOutput(payload, result.text, result.problems);
 }
 
 const isMain =
