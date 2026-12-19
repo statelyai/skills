@@ -316,9 +316,9 @@ var require_xstate_transitions = __commonJS({
           const text = ts3.isTemplateExpression(node) ? node.head.text + node.templateSpans.map((span) => `__xstate_expression__${span.literal.text}`).join("") : node.text;
           const version = hints.get(node) ?? (explicitVersion ? Number(explicitVersion) : void 0);
           const nested = analyze2(text, filename, version, depth + 1);
-          const raw = code.slice(node.getStart(source) + 1, node.end - 1);
+          const raw2 = code.slice(node.getStart(source) + 1, node.end - 1);
           for (const diagnostic of nested) {
-            if (raw === text && !ts3.isTemplateExpression(node)) {
+            if (raw2 === text && !ts3.isTemplateExpression(node)) {
               diagnostics.push({
                 ...diagnostic,
                 start: node.getStart(source) + 1 + diagnostic.start,
@@ -377,12 +377,531 @@ function containsCodeExpression(value, seen = /* @__PURE__ */ new WeakSet()) {
   );
 }
 
+// packages/graph-tools/src/serializeJS.ts
+var VALID_IDENT = /^[a-zA-Z_$][a-zA-Z0-9_$]*$/;
+var RAW_CODE = /* @__PURE__ */ Symbol.for("@statelyai/graph-tools/RawCode");
+var SERIALIZED_COMMENT = /* @__PURE__ */ Symbol.for(
+  "@statelyai/graph-tools/SerializedComment"
+);
+function serializeObjectLiteralKey(key, formatKey) {
+  return key === "__proto__" ? `[${JSON.stringify(key)}]` : formatKey(key);
+}
+var RawCode = class {
+  constructor(code, sourceValue, sourceSlice, preserveWhitespace = false) {
+    this.code = code;
+    this.sourceValue = sourceValue;
+    this.sourceSlice = sourceSlice;
+    this.preserveWhitespace = preserveWhitespace;
+  }
+  code;
+  sourceValue;
+  sourceSlice;
+  preserveWhitespace;
+  [RAW_CODE] = true;
+};
+function isRawCode(value) {
+  return typeof value === "object" && value !== null && RAW_CODE in value && value[RAW_CODE] === true && "code" in value && typeof value.code === "string" && "preserveWhitespace" in value && typeof value.preserveWhitespace === "boolean";
+}
+function raw(code, sourceValue, sourceSlice, preserveWhitespace = false) {
+  return new RawCode(code, sourceValue, sourceSlice, preserveWhitespace);
+}
+var SerializedComment = class {
+  constructor(text) {
+    this.text = text;
+  }
+  text;
+  [SERIALIZED_COMMENT] = true;
+};
+function isSerializedComment(value) {
+  return typeof value === "object" && value !== null && SERIALIZED_COMMENT in value && value[SERIALIZED_COMMENT] === true && "text" in value && typeof value.text === "string";
+}
+var SERIALIZED_SOURCE_ID = /* @__PURE__ */ Symbol.for("stately.sourceId");
+function serializeJS(value, indent = 0, step = 2) {
+  return serializeJSValue(value, indent, step, true);
+}
+function serializeJSONValue(value, indent = 0, step = 2) {
+  return serializeJSValue(value, indent, step, false);
+}
+function serializeJSValue(value, indent, step, expressionsAsCode) {
+  if (expressionsAsCode && isRawCode(value)) {
+    return markSourceValue(value.sourceValue, value.code, value.sourceSlice);
+  }
+  if (expressionsAsCode && isCodeExpression(value)) {
+    return markSourceValue(value, value.expr);
+  }
+  if (value === void 0) return "undefined";
+  if (value === null) return "null";
+  if (typeof value === "string") {
+    return `'${escapeString(value)}'`;
+  }
+  if (typeof value === "bigint") {
+    return `${value}n`;
+  }
+  if (typeof value === "number" || typeof value === "boolean") {
+    return Object.is(value, -0) ? "-0" : String(value);
+  }
+  if (Array.isArray(value)) {
+    return serializeArray(value, indent, step, expressionsAsCode);
+  }
+  if (typeof value === "object") {
+    return serializeObject(
+      value,
+      indent,
+      step,
+      expressionsAsCode
+    );
+  }
+  return String(value);
+}
+function markSourceValue(value, code, slice = { from: 0, to: code.length }) {
+  if (!value) return code;
+  const id = value[SERIALIZED_SOURCE_ID];
+  return id === void 0 ? code : `${code.slice(0, slice.from)}/*__stately_source_${id}_start__*/${code.slice(slice.from, slice.to)}/*__stately_source_${id}_end__*/${code.slice(slice.to)}`;
+}
+function escapeString(s) {
+  return s.replace(/\\/g, "\\\\").replace(/'/g, "\\'").replace(/\n/g, "\\n").replace(/\r/g, "\\r").replace(/\t/g, "\\t");
+}
+function serializeArray(arr, indent, step, expressionsAsCode) {
+  if (arr.length === 0) return markSourceValue(arr, "[]");
+  const inner = indent + step;
+  const pad = " ".repeat(inner);
+  const closePad = " ".repeat(indent);
+  const items = Array.from(
+    { length: arr.length },
+    (_, index) => Object.prototype.hasOwnProperty.call(arr, index) ? `${pad}${serializeNestedJS(arr[index], inner, step, expressionsAsCode)}` : pad
+  );
+  return markSourceValue(arr, `[
+${items.join(",\n")},
+${closePad}]`);
+}
+function serializeNestedJS(value, indent, step, expressionsAsCode) {
+  const serialized = serializeJSValue(
+    value,
+    indent,
+    step,
+    expressionsAsCode
+  );
+  if (!expressionsAsCode || !isRawExpression(value)) return serialized;
+  const sequence = analyzeSequenceExpression(serialized);
+  if (!sequence.isSequence) return serialized;
+  return `(${serialized}${sequence.endsInLineComment ? "\n" : ""})`;
+}
+function analyzeSequenceExpression(source) {
+  let depth = 0;
+  let sawTopLevelComma = false;
+  let quote = null;
+  let escaped = false;
+  let lineComment = false;
+  let blockComment = false;
+  for (let index = 0; index < source.length; index++) {
+    const char = source[index];
+    const next = source[index + 1];
+    if (lineComment) {
+      if (char === "\n" || char === "\r") lineComment = false;
+      continue;
+    }
+    if (blockComment) {
+      if (char === "*" && next === "/") {
+        blockComment = false;
+        index++;
+      }
+      continue;
+    }
+    if (quote) {
+      if (escaped) escaped = false;
+      else if (char === "\\") escaped = true;
+      else if (char === quote) quote = null;
+      continue;
+    }
+    if (char === "/" && next === "/") {
+      lineComment = true;
+      index++;
+      continue;
+    }
+    if (char === "/" && next === "*") {
+      blockComment = true;
+      index++;
+      continue;
+    }
+    if (char === '"' || char === "'" || char === "`") {
+      quote = char;
+      continue;
+    }
+    if (char === "(" || char === "[" || char === "{") depth++;
+    else if (char === ")" || char === "]" || char === "}") depth--;
+    else if (char === "," && depth === 0) sawTopLevelComma = true;
+  }
+  return {
+    isSequence: sawTopLevelComma || depth !== 0 && source.includes(","),
+    endsInLineComment: lineComment
+  };
+}
+function serializeObject(obj, indent, step, expressionsAsCode) {
+  const entries = Object.entries(obj).filter(([, v]) => v !== void 0);
+  if (entries.length === 0) return markSourceValue(obj, "{}");
+  const inner = indent + step;
+  const pad = " ".repeat(inner);
+  const closePad = " ".repeat(indent);
+  const lines = entries.map(([key, val]) => {
+    if (expressionsAsCode && isSerializedComment(val)) {
+      return `${pad}${val.text}`;
+    }
+    const k = serializeObjectLiteralKey(
+      key,
+      (name) => VALID_IDENT.test(name) ? name : `'${escapeString(name)}'`
+    );
+    const serialized = serializeNestedJS(
+      val,
+      inner,
+      step,
+      expressionsAsCode
+    );
+    if (expressionsAsCode && isRawExpression(val) && serialized.includes("\n")) {
+      const indentedCode = preservesAuthoredWhitespace(val) ? serialized : indentRawCode(serialized, inner);
+      return `${pad}${k}: ${indentedCode},`;
+    }
+    return `${pad}${k}: ${serialized},`;
+  });
+  return markSourceValue(obj, `{
+${lines.join("\n")}
+${closePad}}`);
+}
+function preservesAuthoredWhitespace(value) {
+  if (isCodeExpression(value)) return true;
+  if (isRawCode(value) && value.preserveWhitespace) return true;
+  const sourceValue = isRawCode(value) ? value.sourceValue : value;
+  return Boolean(
+    sourceValue && typeof sourceValue === "object" && SERIALIZED_SOURCE_ID in sourceValue
+  );
+}
+function isRawExpression(value) {
+  return isRawCode(value) || isCodeExpression(value);
+}
+function indentRawCode(code, indent) {
+  const lines = code.split("\n");
+  if (lines.length <= 1) return code;
+  const pad = " ".repeat(indent);
+  return [
+    lines[0],
+    ...lines.slice(1).map((line) => line.trim() === "" ? "" : `${pad}${line}`)
+  ].join("\n");
+}
+
 // packages/graph-tools/src/jsonSchemaToTSType.ts
 var BIGINT_SCHEMA = { tsType: "bigint" };
+function isBigIntSchema(schema) {
+  return typeof schema === "object" && schema.tsType === "bigint";
+}
+
+// packages/graph-tools/src/notSchema.ts
+var NOT_MESSAGE = "Value must not match the excluded schema";
+var NOT_PARAMS = { jsonSchemaKeyword: "not" };
 
 // packages/graph-tools/src/uniqueItemsSchema.ts
 var UNIQUE_ITEMS_MESSAGE = "Array items must be unique";
 var UNIQUE_ITEMS_PARAMS = { jsonSchemaKeyword: "uniqueItems" };
+
+// packages/graph-tools/src/jsonSchemaToZod.ts
+function jsonSchemaToZodExclusion(schema) {
+  return jsonSchemaToZodWithPurpose(schema, "validation");
+}
+function jsonSchemaToZodWithPurpose(schema, purpose) {
+  if (schema === false) return "z.never()";
+  if (schema === true || schema === void 0 || schema === null) {
+    return "z.unknown()";
+  }
+  let result = schemaToZodWithoutDefault(schema, purpose);
+  result = applyRequiredConstraint(result, schema, purpose);
+  result = applyUniqueItemsConstraint(result, schema);
+  result = applyNotConstraint(result, schema);
+  if (purpose === "runtime" && schema.default !== void 0) {
+    return `${result}.default(${serializeJSONValue(schema.default)})`;
+  }
+  return result;
+}
+function schemaToZodWithoutDefault(schema, purpose) {
+  if (isBigIntSchema(schema)) return "z.bigint()";
+  if (schema.enum) {
+    return enumToZod(schema.enum, purpose);
+  }
+  if (schema.const !== void 0) {
+    return constToZod(schema.const);
+  }
+  if (schema.oneOf) {
+    return xorToZod(schema.oneOf, purpose);
+  }
+  if (schema.anyOf) {
+    return unionToZod(schema.anyOf, purpose);
+  }
+  if (schema.allOf) {
+    const schemas = schema.allOf.map(
+      (definition) => definitionToZod(definition, purpose)
+    );
+    if (schemas.length === 0) return "z.unknown()";
+    return schemas.slice(1).reduce(
+      (result, next) => `z.intersection(${result}, ${next})`,
+      schemas[0]
+    );
+  }
+  if (Array.isArray(schema.type)) {
+    const schemaWithoutDefault = { ...schema };
+    delete schemaWithoutDefault.default;
+    delete schemaWithoutDefault.uniqueItems;
+    delete schemaWithoutDefault.not;
+    return unionToZod(
+      schema.type.map((type) => ({ ...schemaWithoutDefault, type })),
+      purpose
+    );
+  }
+  if (schema.type === "array") {
+    const items = schema.items;
+    let result;
+    if (Array.isArray(items)) {
+      const positionalItems = items.map((item, index) => {
+        const optional = purpose === "validation" ? index >= (schema.minItems ?? 0) : typeof schema.minItems === "number" && index >= schema.minItems && !definitionHasDefault(item);
+        return raw(
+          `${definitionToZod(item, purpose)}${optional ? ".optional()" : ""}`
+        );
+      });
+      result = `z.tuple(${serializeJS(positionalItems)})`;
+      const hasRest = schema.additionalItems === true || typeof schema.additionalItems === "object" && schema.additionalItems !== null || purpose === "validation" && schema.additionalItems === void 0;
+      if (schema.additionalItems === true) {
+        result += ".rest(z.unknown())";
+      } else if (hasRest) {
+        result += `.rest(${definitionToZod(schema.additionalItems, purpose)})`;
+      }
+      return applyTupleLengthConstraints(result, schema, items.length, hasRest);
+    }
+    result = `z.array(${definitionToZod(items, purpose)})`;
+    return applyArrayConstraints(result, schema);
+  }
+  if (schema.type === "object" || schema.properties) {
+    return objectToZod(schema, purpose);
+  }
+  if (schema.type) {
+    return primitiveToZod(schema, schema.type, purpose);
+  }
+  return "z.unknown()";
+}
+function objectToZod(schema, purpose) {
+  const properties = schema.properties ?? {};
+  const required = new Set(
+    Array.isArray(schema.required) ? schema.required : []
+  );
+  const shape = Object.fromEntries(
+    Object.entries(properties).map(([key, definition]) => {
+      const value = definitionToZod(definition, purpose);
+      const optional = isRequiredProperty(key, definition, required) || purpose === "runtime" && definitionHasDefault(definition) ? "" : ".optional()";
+      return [key, raw(`${value}${optional}`)];
+    })
+  );
+  let result = `z.object(${serializeJS(shape)})`;
+  if (schema.additionalProperties === false) {
+    result += ".strict()";
+  } else if (schema.additionalProperties === true || schema.additionalProperties === void 0 && schema["x-zod-unknownKeys"] !== "strip") {
+    result = `z.looseObject(${serializeJS(shape)})`;
+  } else if (schema.additionalProperties) {
+    result += `.catchall(${definitionToZod(schema.additionalProperties, purpose)})`;
+  }
+  return result;
+}
+function primitiveToZod(schema, type, purpose) {
+  let result;
+  switch (type) {
+    case "string":
+      result = "z.string()";
+      if (schema.format === "email") result += ".email()";
+      if (schema.format === "uri" || schema.format === "url") {
+        result += ".url()";
+      }
+      if (schema.format === "uuid") result += ".uuid()";
+      if (schema.format === "date-time") {
+        result += ".datetime({ offset: true })";
+      }
+      if (typeof schema.minLength === "number") {
+        result += `.min(${schema.minLength})`;
+      }
+      if (typeof schema.maxLength === "number") {
+        result += `.max(${schema.maxLength})`;
+      }
+      if (schema.pattern) {
+        result += `.regex(new RegExp(${serializeJS(schema.pattern)}))`;
+      }
+      break;
+    case "number":
+    case "integer":
+      result = "z.number()";
+      if (type === "integer") result += ".int()";
+      if (typeof schema.minimum === "number") {
+        result += `.min(${schema.minimum})`;
+      }
+      if (typeof schema.maximum === "number") {
+        result += `.max(${schema.maximum})`;
+      }
+      if (typeof schema.exclusiveMinimum === "number") {
+        result += `.gt(${schema.exclusiveMinimum})`;
+      }
+      if (typeof schema.exclusiveMaximum === "number") {
+        result += `.lt(${schema.exclusiveMaximum})`;
+      }
+      if (typeof schema.multipleOf === "number") {
+        result += `.multipleOf(${schema.multipleOf})`;
+      }
+      break;
+    case "boolean":
+      result = "z.boolean()";
+      break;
+    case "null":
+      result = "z.null()";
+      break;
+    case "object":
+      result = objectToZod(schema, purpose);
+      break;
+    default:
+      result = "z.unknown()";
+      break;
+  }
+  return result;
+}
+var uniqueItemsRefinement = `.refine((value) => {
+  if (!Array.isArray(value)) return true;
+  try {
+    const serialized = value.map((item) =>
+      JSON.stringify(item, (key, itemValue) => {
+        if (typeof itemValue === 'undefined') return ['undefined'];
+        if (typeof itemValue === 'number' && !Number.isFinite(itemValue)) {
+          return ['number', String(itemValue)];
+        }
+        if (typeof itemValue === 'bigint') {
+          return ['bigint', itemValue.toString()];
+        }
+        if (itemValue !== null && typeof itemValue === 'object') {
+          if (Array.isArray(itemValue)) return ['array', ...itemValue];
+          return [
+            'object',
+            ...Object.keys(itemValue)
+              .sort()
+              .flatMap((objectKey) => [objectKey, itemValue[objectKey]]),
+          ];
+        }
+        return itemValue;
+      }),
+    );
+    return new Set(serialized).size === serialized.length;
+  } catch {
+    return false;
+  }
+}, {
+  message: ${serializeJS(UNIQUE_ITEMS_MESSAGE)},
+  params: ${serializeJS(UNIQUE_ITEMS_PARAMS)},
+})`;
+function applyRequiredConstraint(result, schema, purpose) {
+  if (purpose !== "validation" || !Array.isArray(schema.required) || schema.required.length === 0) {
+    return result;
+  }
+  const requiredKeys = `[${schema.required.map((key) => serializeJS(key)).join(", ")}]`;
+  return `z.unknown().refine((value) =>
+  value === null ||
+  typeof value !== 'object' ||
+  Array.isArray(value) ||
+  ${requiredKeys}.every((key) => Object.prototype.hasOwnProperty.call(value, key))
+).pipe(${result})`;
+}
+function applyNotConstraint(result, schema) {
+  if (schema.not === void 0 || schema.not === false) return result;
+  if (schema.not === true) return "z.never()";
+  const excludedSchema = definitionToZod(schema.not, "validation");
+  const params = serializeJS(
+    {
+      ...NOT_PARAMS,
+      schema: raw(serializeJSONValue(schema.not))
+    },
+    4
+  );
+  return `z.unknown().refine(
+  (value) => !(${excludedSchema}).safeParse(value).success,
+  {
+    message: ${serializeJS(NOT_MESSAGE)},
+    params: ${params},
+  },
+).pipe(${result})`;
+}
+function applyUniqueItemsConstraint(result, schema) {
+  if (!schema.uniqueItems) return result;
+  return `z.unknown()${uniqueItemsRefinement}.pipe(${result})`;
+}
+function applyTupleLengthConstraints(result, schema, positionalCount, hasRest) {
+  const constraints = [];
+  if (typeof schema.minItems === "number" && schema.minItems > 0) {
+    constraints.push(`.check(z.minLength(${schema.minItems}))`);
+  }
+  if (typeof schema.maxItems === "number" && (hasRest || schema.maxItems < positionalCount)) {
+    constraints.push(`.check(z.maxLength(${schema.maxItems}))`);
+  }
+  if (constraints.length === 0) return result;
+  return `z.array(z.unknown())${constraints.join("")}.pipe(${result})`;
+}
+function applyArrayConstraints(result, schema) {
+  if (typeof schema.minItems === "number") result += `.min(${schema.minItems})`;
+  if (typeof schema.maxItems === "number") result += `.max(${schema.maxItems})`;
+  return result;
+}
+function constToZod(value) {
+  if (Array.isArray(value)) {
+    return `z.tuple(${serializeJS(
+      value.map((item) => raw(constToZod(item)))
+    )})`;
+  }
+  if (typeof value === "object" && value !== null) {
+    const shape = Object.fromEntries(
+      Object.entries(value).map(([key, item]) => [
+        key,
+        raw(constToZod(item))
+      ])
+    );
+    return `z.object(${serializeJS(shape)}).strict()`;
+  }
+  return `z.literal(${serializeJS(value)})`;
+}
+function enumToZod(values, purpose) {
+  if (values.length === 0) return "z.never()";
+  if (values.every((value) => typeof value === "string")) {
+    if (values.length === 1) return `z.literal(${serializeJS(values[0])})`;
+    return `z.enum(${serializeJS(values)})`;
+  }
+  return unionToZod(
+    values.map((value) => ({ const: value })),
+    purpose
+  );
+}
+function unionToZod(definitions, purpose) {
+  const schemas = definitions.map(
+    (definition) => definitionToZod(definition, purpose)
+  );
+  if (schemas.length === 0) return "z.never()";
+  if (schemas.length === 1) return schemas[0];
+  return `z.union(${serializeJS(schemas.map((schema) => raw(schema)))})`;
+}
+function xorToZod(definitions, purpose) {
+  const schemas = definitions.map(
+    (definition) => definitionToZod(definition, purpose)
+  );
+  if (schemas.length === 0) return "z.never()";
+  if (schemas.length === 1) return schemas[0];
+  return `z.xor(${serializeJS(schemas.map((schema) => raw(schema)))})`;
+}
+function definitionToZod(definition, purpose) {
+  if (definition === false) return "z.never()";
+  if (definition === true || definition === void 0) return "z.unknown()";
+  return jsonSchemaToZodWithPurpose(definition, purpose);
+}
+function definitionHasDefault(definition) {
+  return typeof definition === "object" && definition !== null && definition.default !== void 0;
+}
+function isRequiredProperty(key, definition, required) {
+  if (required.has(key)) return true;
+  return typeof definition === "object" && definition !== null && definition.required === true;
+}
 
 // packages/graph-tools/src/xstateMeta.ts
 var XSTATE_V6_FN_TRANSITION_META = "@statelyai.xstate.v6.fnTransition";
@@ -976,6 +1495,128 @@ function objectLiteralStringProperty(node, name) {
     return null;
   return value.text;
 }
+function canonicalSchemaPropertyName(node) {
+  if (import_typescript2.default.isComputedPropertyName(node)) {
+    return `computed:${canonicalizeSchemaExpressionNode(node.expression)}`;
+  }
+  return `key:${node.text}`;
+}
+function canonicalizeSchemaExpressionNode(node) {
+  while (import_typescript2.default.isParenthesizedExpression(node)) node = node.expression;
+  if (import_typescript2.default.isIdentifier(node)) return `identifier:${node.text}`;
+  if (import_typescript2.default.isStringLiteral(node) || import_typescript2.default.isNoSubstitutionTemplateLiteral(node)) {
+    return `string:${JSON.stringify(node.text)}`;
+  }
+  if (import_typescript2.default.isNumericLiteral(node)) return `number:${node.text}`;
+  if (import_typescript2.default.isBigIntLiteral(node)) return `bigint:${node.text}`;
+  if (import_typescript2.default.isRegularExpressionLiteral(node)) return `regexp:${node.text}`;
+  if (import_typescript2.default.isPrefixUnaryExpression(node) || import_typescript2.default.isPostfixUnaryExpression(node)) {
+    return `${import_typescript2.default.SyntaxKind[node.kind]}(${import_typescript2.default.SyntaxKind[node.operator]},${canonicalizeSchemaExpressionNode(node.operand)})`;
+  }
+  if (import_typescript2.default.isPropertyAssignment(node)) {
+    return `PropertyAssignment(${canonicalSchemaPropertyName(node.name)},${canonicalizeSchemaExpressionNode(node.initializer)})`;
+  }
+  if (import_typescript2.default.isShorthandPropertyAssignment(node)) {
+    const objectAssignment = node.objectAssignmentInitializer ? `,${canonicalizeSchemaExpressionNode(node.objectAssignmentInitializer)}` : "";
+    return `ShorthandPropertyAssignment(${canonicalSchemaPropertyName(node.name)}${objectAssignment})`;
+  }
+  const children = [];
+  import_typescript2.default.forEachChild(node, (child) => {
+    children.push(canonicalizeSchemaExpressionNode(child));
+  });
+  return `${import_typescript2.default.SyntaxKind[node.kind]}(${children.join(",")})`;
+}
+function canonicalizeSchemaExpressionText(text) {
+  const source = import_typescript2.default.createSourceFile(
+    "schema-expression.ts",
+    `const schema = (${text});`,
+    import_typescript2.default.ScriptTarget.Latest,
+    true,
+    import_typescript2.default.ScriptKind.TS
+  );
+  const statement = source.statements[0];
+  if (source.statements.length !== 1 || !statement || !import_typescript2.default.isVariableStatement(statement) || statement.declarationList.declarations.length !== 1) {
+    return null;
+  }
+  const declaration = statement.declarationList.declarations[0];
+  if (!declaration?.initializer) return null;
+  return canonicalizeSchemaExpressionNode(declaration.initializer);
+}
+function notRefinementSchemaExpression(refinement) {
+  const arrow = unwrapExpression2(refinement);
+  if (!import_typescript2.default.isArrowFunction(arrow) || arrow.parameters.length !== 1) return null;
+  const parameter = arrow.parameters[0];
+  if (!parameter || !import_typescript2.default.isIdentifier(parameter.name) || import_typescript2.default.isBlock(arrow.body)) {
+    return null;
+  }
+  const body = unwrapExpression2(arrow.body);
+  if (!import_typescript2.default.isPrefixUnaryExpression(body) || body.operator !== import_typescript2.default.SyntaxKind.ExclamationToken) {
+    return null;
+  }
+  const success = unwrapExpression2(body.operand);
+  if (!import_typescript2.default.isPropertyAccessExpression(success) || success.name.text !== "success") {
+    return null;
+  }
+  const safeParse = unwrapExpression2(success.expression);
+  if (!import_typescript2.default.isCallExpression(safeParse) || !import_typescript2.default.isPropertyAccessExpression(safeParse.expression) || safeParse.expression.name.text !== "safeParse" || safeParse.arguments.length !== 1) {
+    return null;
+  }
+  const input = unwrapExpression2(safeParse.arguments[0]);
+  if (!import_typescript2.default.isIdentifier(input) || input.text !== parameter.name.text) {
+    return null;
+  }
+  return unwrapExpression2(safeParse.expression.expression);
+}
+function notPipeSchema(value, bindings, imports, requireObject) {
+  if (value.arguments.length !== 1) return null;
+  if (!import_typescript2.default.isPropertyAccessExpression(value.expression)) return null;
+  const refinementCall = unwrapExpression2(value.expression.expression);
+  if (!import_typescript2.default.isCallExpression(refinementCall) || !import_typescript2.default.isPropertyAccessExpression(refinementCall.expression) || refinementCall.expression.name.text !== "refine" || refinementCall.arguments.length !== 2)
+    return null;
+  const refinement = refinementCall.arguments[0];
+  const options = refinementCall.arguments[1];
+  if (!refinement || !options) return null;
+  const excludedSchemaExpression = notRefinementSchemaExpression(refinement);
+  if (!excludedSchemaExpression) return null;
+  const optionsObject = unwrapExpression2(options);
+  if (objectLiteralStringProperty(optionsObject, "message") !== NOT_MESSAGE) {
+    return null;
+  }
+  const params = objectLiteralProperty(optionsObject, "params");
+  if (!params || objectLiteralStringProperty(params, "jsonSchemaKeyword") !== NOT_PARAMS.jsonSchemaKeyword) {
+    return null;
+  }
+  const notSchemaExpression = objectLiteralProperty(params, "schema");
+  const notSchemaValue = notSchemaExpression ? jsonLiteralExpressionToValue(notSchemaExpression) : void 0;
+  const metadataNotSchema = notSchemaValue !== void 0 && typeof notSchemaValue === "object" && notSchemaValue !== null && !Array.isArray(notSchemaValue) ? notSchemaValue : void 0;
+  const notSchema = schemaExpressionToValue(
+    excludedSchemaExpression,
+    bindings,
+    imports,
+    false,
+    metadataNotSchema
+  );
+  if (notSchema === null) return null;
+  const unknownSchema = schemaExpressionToValue(
+    refinementCall.expression.expression,
+    bindings,
+    imports
+  );
+  if (unknownSchema !== true) return null;
+  const schema = schemaExpressionToValue(
+    value.arguments[0],
+    bindings,
+    imports,
+    requireObject
+  );
+  if (schema === null) return null;
+  if (schema === false) return false;
+  if (schema === true) return { not: notSchema };
+  return {
+    ...schema,
+    not: schema.not === void 0 ? notSchema : { anyOf: [schema.not, notSchema] }
+  };
+}
 function uniqueItemsPipeSchema(value, bindings, imports, requireObject) {
   if (value.arguments.length !== 1) return null;
   if (!import_typescript2.default.isPropertyAccessExpression(value.expression)) return null;
@@ -1009,18 +1650,33 @@ function uniqueItemsPipeSchema(value, bindings, imports, requireObject) {
   if (schema === false) return false;
   return { ...schema, uniqueItems: true };
 }
-function schemaExpressionToValue(node, bindings, imports, requireObject = false) {
+function schemaExpressionToValue(node, bindings, imports, requireObject = false, generatedSchemaHint) {
   const typed = typesCallSchema(node, bindings, imports);
   if (typed !== null) {
     if (requireObject && typed === false) return null;
     return typed;
   }
   const value = unwrapExpression2(node);
+  if (!requireObject && generatedSchemaHint !== void 0 && typeof generatedSchemaHint === "object" && generatedSchemaHint !== null && !Array.isArray(generatedSchemaHint)) {
+    const generatedExpression = canonicalizeSchemaExpressionText(
+      jsonSchemaToZodExclusion(generatedSchemaHint)
+    );
+    if (generatedExpression && canonicalizeSchemaExpressionNode(value) === generatedExpression) {
+      return generatedSchemaHint;
+    }
+  }
   if (!import_typescript2.default.isCallExpression(value) || !import_typescript2.default.isPropertyAccessExpression(value.expression))
     return null;
   const { expression: receiver, name } = value.expression;
   if (import_typescript2.default.isCallExpression(unwrapExpression2(receiver))) {
     if (name.text === "pipe") {
+      const notSchema = notPipeSchema(
+        value,
+        bindings,
+        imports,
+        requireObject
+      );
+      if (notSchema !== null) return notSchema;
       const uniqueItemsSchema = uniqueItemsPipeSchema(
         value,
         bindings,
@@ -1112,6 +1768,49 @@ function schemaExpressionToValue(node, bindings, imports, requireObject = false)
   }
   if (name.text === "bigint" && value.arguments.length === 0) {
     return requireObject ? null : BIGINT_SCHEMA;
+  }
+  if (name.text === "literal" && value.arguments.length === 1) {
+    const literal = jsonLiteralExpressionToValue(
+      unwrapExpression2(value.arguments[0])
+    );
+    if (literal === void 0) return null;
+    if (Array.isArray(literal)) {
+      if (requireObject) return null;
+      return { enum: literal };
+    }
+    if (requireObject && (typeof literal !== "object" || literal === null)) {
+      return null;
+    }
+    return { const: literal };
+  }
+  if (name.text === "enum" && value.arguments.length === 1) {
+    if (requireObject) return null;
+    const values = jsonLiteralExpressionToValue(
+      unwrapExpression2(value.arguments[0])
+    );
+    if (!Array.isArray(values) || values.some((item) => typeof item !== "string")) {
+      return null;
+    }
+    return { enum: values };
+  }
+  if ((name.text === "union" || name.text === "xor") && value.arguments.length === 1) {
+    if (requireObject) return null;
+    const membersExpression = unwrapExpression2(value.arguments[0]);
+    if (!import_typescript2.default.isArrayLiteralExpression(membersExpression)) return null;
+    const definitions = [];
+    for (const member of membersExpression.elements) {
+      const definition = schemaExpressionToValue(member, bindings, imports);
+      if (definition === null) return null;
+      definitions.push(definition);
+    }
+    return name.text === "union" ? { anyOf: definitions } : { oneOf: definitions };
+  }
+  if (name.text === "intersection" && value.arguments.length === 2) {
+    if (requireObject) return null;
+    const left = schemaExpressionToValue(value.arguments[0], bindings, imports);
+    const right = schemaExpressionToValue(value.arguments[1], bindings, imports);
+    if (left === null || right === null) return null;
+    return { allOf: [left, right] };
   }
   if (name.text === "array" && value.arguments.length === 1 && !requireObject) {
     const items = schemaExpressionToValue(
@@ -1812,8 +2511,8 @@ function expressionStatementAction(statement, enqName, bindings) {
     return arg && import_typescript2.default.isExpression(arg) ? expressionToValue(arg, bindings, { effectArgumentValue: true }, 0) : void 0;
   };
   const spreadOpts = (index) => {
-    const raw = value(index);
-    const opts = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+    const raw2 = value(index);
+    const opts = raw2 && typeof raw2 === "object" && !Array.isArray(raw2) ? raw2 : {};
     return namedTimerDelay === null ? opts : { ...opts, delay: namedTimerDelay };
   };
   if (method === "emit") {
