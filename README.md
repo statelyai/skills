@@ -13,6 +13,8 @@ Stately Skills are Claude skills for keeping your code, docs, and diagrams in sy
 - **[xstate-v5](skills/xstate-v5/README.md)** - Design, implement, review, and migrate XState v5 statecharts in TypeScript using modern v5 patterns.
 - **[xstate-v6](skills/xstate-v6/README.md)** - Write, review, and migrate XState v6 machines by reading the docs that ship with the installed package.
 
+The `stately` skill README is synced from statelyai/viz with the skill.
+
 ## Install
 
 <!-- Claude Code plugin from .claude-plugin/plugin.json, .claude-plugin/marketplace.json and .mcp.json; Codex plugin from plugin.json and mcp.json -->
