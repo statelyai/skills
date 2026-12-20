@@ -12,7 +12,9 @@ The coding host reads source. Stately stores and displays the resulting estimate
    capability as its own feature and group them by user task with `category`.
    Give each feature a summary, `path:start-end` citations of the code that
    implements it (not a route table or dispatcher that only references it),
-   uncertainty and evidence-supported entry points. User stories are optional.
+   uncertainty and evidence-supported entry points. For a full inventory, include
+   stories and requirements for features with and without flows. Follow the
+   writing guidance below.
    Before finishing, sweep each user-facing surface for missed capabilities:
    settings and preferences, configuration options and environment variables,
    keyboard shortcuts and gestures, themes and localization, integrations,
@@ -30,6 +32,26 @@ The coding host reads source. Stately stores and displays the resulting estimate
    continue with [evidence-angles.md](evidence-angles.md).
 5. Return the project Features URL, scope and gaps. The user reviews the inventory
    and chooses **Review changes → Save review baseline** before future updates.
+
+## Write for a reader new to the project
+
+- Keep the feature name short. Start the summary with what someone can do.
+  Name the role when the evidence supports it. Otherwise use "You can".
+  Explain unfamiliar terms, timing and effects in a short second paragraph.
+  Put navigation steps in `entryPoints`.
+- Give each story one goal. Write a title that makes sense in a collapsed
+  list, such as "A shopper can track a delivery". Use the same role in
+  `asA`. Explain the person's intent and motivation in `iWant` and `soThat`.
+  Link only the features needed for this goal. Split unrelated tasks even
+  when they share a screen.
+- In `independentTest`, give a starting point, an action and a result the
+  person can observe. Keep priority and review status out of the prose.
+- A requirement explains what to expect from this feature in this story.
+  Start with a successful example. Give supported alternatives and errors
+  separate named Given/When/Then scenarios. Read each feature in isolation
+  and check that its stories and examples still make sense.
+- Apply these rules to new and changed prose. Preserve human edits and
+  review decisions when updating an existing project.
 
 ## During ordinary coding work
 
