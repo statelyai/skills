@@ -28,8 +28,5 @@ upstream guide; package metadata contains only the ESM runtime boundary.
 SANY additionally exposes loaded module names for exact local dependency
 bindings. This is provenance metadata; checking algorithms remain unchanged.
 
-The view loader links user views through a top-level-await wrapper. Node
-otherwise prints primitive synchronous module evaluation failures with an
-internal `evaluateSync()` frame before `import()` rejects; the command's own
-catch owns that error output. View semantics and checking algorithms are
-unchanged.
+Both CLI workers load view modules through an asynchronous module wrapper.
+This keeps caught errors out of Node's synchronous module diagnostics.

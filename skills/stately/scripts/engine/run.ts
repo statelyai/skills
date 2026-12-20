@@ -4,6 +4,7 @@ import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { inspect } from "node:util";
 import { boundRun, chartRun, configText } from "./backends/cfg.ts";
 import { plainText } from "./backends/plain-text.ts";
@@ -14,9 +15,11 @@ import { readMessages } from "./frontends/messages.ts";
 import { initialOnlyProperties, readChecks, readSany, readSpec } from "./frontends/spec.ts";
 import { readTrace } from "./frontends/trace.ts";
 import { type Break, readVerdict } from "./frontends/verdict.ts";
+import { checkView } from "./frontends/view.ts";
 import {
   type Bug,
   CHART_STATES,
+  type CheckedView,
   type CheckResult,
   type ConfigSection,
   hasSection,
@@ -39,6 +42,19 @@ import {
 } from "./ir.ts";
 import { addPast, deadEnds, finder, lasso, mark } from "./passes/annotate.ts";
 import { pathGraph } from "./passes/paths.ts";
+
+/** Keep view errors on the CLI's diagnostic path. Node 26.15 prints an
+ * internal stack to stderr for a synchronous module that throws null, even
+ * when import() catches it. A top-level await selects async evaluation.
+ * The view itself retains its file URL, relative imports and all exports. */
+export async function loadView(file: string): Promise<CheckedView> {
+  const href = pathToFileURL(file).href;
+  const source = `import * as view from ${JSON.stringify(href)}; await 0; export { view };`;
+  // Bun needs a base64 data URL to preserve the named export.
+  const encoded = Buffer.from(source).toString("base64");
+  const { view } = await import(`data:text/javascript;base64,${encoded}`);
+  return checkView(view, inspect);
+}
 
 export function* fileLines(file: string) {
   const fd = fs.openSync(file, "r");

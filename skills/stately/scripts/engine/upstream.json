@@ -85,15 +85,17 @@
       "adaptation": "Return resolved projection labels for exact native trace bindings."
     },
     "run.ts": {
-      "upstreamSha256": "fb6ec4a1835a15e6e72df28bb932b8df5a4c04c5de6f9c270fd63ff5cd148dc7"
+      "upstreamSha256": "fb6ec4a1835a15e6e72df28bb932b8df5a4c04c5de6f9c270fd63ff5cd148dc7",
+      "localSha256": "d6739718ac1c87a20d0692a488999c9925b14f07838ea0e7f2c270e9d62eb50e",
+      "adaptation": "Load a view through an asynchronous module to avoid internal Node diagnostics for caught errors."
     },
     "statechart.ts": {
       "upstreamSha256": "5d5feff7d78204c828a8e30d531d23419234a81a7149dc3e48efb08dd770d6c1"
     },
     "worker.ts": {
       "upstreamSha256": "1f18ed5ef806982e05e8a40fc217e88257700b28b63cb4acbd647872f85f782b",
-      "localSha256": "8f3080cc73b9596ccde29e130104042bb45bad52d8881993c389f9efae97a188",
-      "adaptation": "Import views through an async wrapper so thrown primitives are reported without Node's synchronous loader frame."
+      "localSha256": "48e56b05a85da197732be27676c8394fcc04c128bfb8517a9d4e35f11e161c08",
+      "adaptation": "Use the same asynchronous view loader as the Stately CLI."
     }
   }
 }
