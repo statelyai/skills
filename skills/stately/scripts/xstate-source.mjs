@@ -355,6 +355,7 @@ var V6_ARG_BINDINGS = [
   "delays",
   "children",
   "self",
+  "parent",
   "system"
 ];
 
