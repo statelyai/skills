@@ -3817,8 +3817,7 @@ function expressionToValue(expression, bindings, context = {}, depth = 0) {
       const binding = scopedSourceBinding(node, node.text, bindings);
       if (binding) {
         const unwrapped = import_typescript2.default.isFunctionDeclaration(binding) ? binding : unwrapExpression2(binding);
-        if (isFunctionBinding(unwrapped) && hasLocalLexicalCapture(unwrapped))
-          return null;
+        if (hasLocalLexicalCapture(unwrapped)) return null;
         const code = import_typescript2.default.isFunctionDeclaration(binding) ? binding.getText() : unwrapped.getText();
         return inlineCodeExpression(
           code,
@@ -3827,8 +3826,7 @@ function expressionToValue(expression, bindings, context = {}, depth = 0) {
       }
       return void 0;
     }
-    if (isFunctionBinding(node) && hasLocalLexicalCapture(node))
-      return null;
+    if (hasLocalLexicalCapture(node)) return null;
     return inlineCodeExpression(
       node.getText(),
       codeImportsForExpression(node.getText(), context.imports)
@@ -4263,7 +4261,11 @@ function isPreservedModuleScopeDeclaration(declaration, file) {
   if (import_typescript2.default.isVariableDeclaration(declaration)) {
     const list = declaration.parent;
     const statement = list?.parent;
-    return import_typescript2.default.isIdentifier(declaration.name) && Boolean(declaration.initializer) && import_typescript2.default.isVariableDeclarationList(list) && import_typescript2.default.isVariableStatement(statement) && statement.parent === file;
+    return import_typescript2.default.isIdentifier(declaration.name) && import_typescript2.default.isVariableDeclarationList(list) && import_typescript2.default.isVariableStatement(statement) && statement.parent === file && (Boolean(declaration.initializer) || Boolean(
+      statement.modifiers?.some(
+        ({ kind }) => kind === import_typescript2.default.SyntaxKind.DeclareKeyword
+      )
+    ));
   }
   return (import_typescript2.default.isFunctionDeclaration(declaration) || import_typescript2.default.isClassDeclaration(declaration) || import_typescript2.default.isEnumDeclaration(declaration) || import_typescript2.default.isInterfaceDeclaration(declaration) || import_typescript2.default.isTypeAliasDeclaration(declaration)) && declaration.parent === file;
 }
@@ -4289,18 +4291,19 @@ function isUninitializedMergedModuleVarDeclaration(declaration, declarations, fi
 function isLocalCaptureDeclaration(declaration, boundary, file, declarations) {
   return !nodeContains(boundary, declaration) && !isPreservedModuleScopeDeclaration(declaration, file) && !isUninitializedMergedModuleVarDeclaration(declaration, declarations, file);
 }
-function hasLocalLexicalCapture(fn) {
-  const file = fn.getSourceFile();
-  const checker = typeCheckerFor(file);
+function hasLocalLexicalCapture(expression) {
+  const file = expression.getSourceFile();
+  let checker;
   let captured = false;
   const visit = (node) => {
     if (captured) return;
     if (import_typescript2.default.isIdentifier(node) && canReplaceIdentifier(node)) {
+      checker ??= typeCheckerFor(file);
       const symbol = import_typescript2.default.isShorthandPropertyAssignment(node.parent) && node.parent.name === node ? checker.getShorthandAssignmentValueSymbol(node.parent) : checker.getSymbolAtLocation(node);
       if (symbol?.declarations?.some(
         (declaration) => isLocalCaptureDeclaration(
           declaration,
-          fn,
+          expression,
           file,
           symbol.declarations ?? []
         )
@@ -4311,7 +4314,7 @@ function hasLocalLexicalCapture(fn) {
     }
     import_typescript2.default.forEachChild(node, visit);
   };
-  visit(fn);
+  visit(expression);
   return captured;
 }
 function collectSchemaTypeBindings(file) {
@@ -4937,12 +4940,25 @@ function sourceScopeForConfig(file, config, machineCall) {
   }
   for (const [name, declaration] of types)
     declarations.set(name, [...declarations.get(name) ?? [], declaration]);
-  for (const statement of file.statements)
-    if ((import_typescript2.default.isClassDeclaration(statement) || import_typescript2.default.isEnumDeclaration(statement)) && statement.name)
+  for (const statement of file.statements) {
+    if ((import_typescript2.default.isClassDeclaration(statement) || import_typescript2.default.isEnumDeclaration(statement)) && statement.name) {
       declarations.set(statement.name.text, [
         ...declarations.get(statement.name.text) ?? [],
         statement
       ]);
+    } else if (import_typescript2.default.isVariableStatement(statement) && statement.modifiers?.some(
+      ({ kind }) => kind === import_typescript2.default.SyntaxKind.DeclareKeyword
+    )) {
+      for (const declaration of statement.declarationList.declarations) {
+        if (!import_typescript2.default.isIdentifier(declaration.name) || declaration.initializer)
+          continue;
+        declarations.set(declaration.name.text, [
+          ...declarations.get(declaration.name.text) ?? [],
+          declaration
+        ]);
+      }
+    }
+  }
   const needed = /* @__PURE__ */ new Set();
   const neededImports = /* @__PURE__ */ new Map();
   const visit = (root) => {
@@ -5018,7 +5034,9 @@ function sourceScopeForConfig(file, config, machineCall) {
     declarations: [...declarations].flatMap(
       ([name, nodes]) => needed.has(name) ? nodes.filter((node) => node !== selectedDeclaration) : []
     ).sort((left, right) => left.pos - right.pos).map(
-      (declaration) => import_typescript2.default.isVariableDeclaration(declaration) ? `${declaration.parent.flags & import_typescript2.default.NodeFlags.Const ? "const" : declaration.parent.flags & import_typescript2.default.NodeFlags.Let ? "let" : "var"} ${declaration.getText()};` : declaration.getText().replace(/^export\s+(default\s+)?/, "")
+      (declaration) => import_typescript2.default.isVariableDeclaration(declaration) ? `${import_typescript2.default.isVariableStatement(declaration.parent.parent) && declaration.parent.parent.modifiers?.some(
+        ({ kind }) => kind === import_typescript2.default.SyntaxKind.DeclareKeyword
+      ) ? "declare " : ""}${declaration.parent.flags & import_typescript2.default.NodeFlags.Const ? "const" : declaration.parent.flags & import_typescript2.default.NodeFlags.Let ? "let" : "var"} ${declaration.getText()};` : declaration.getText().replace(/^export\s+(default\s+)?/, "")
     ),
     imports: [...neededImports.entries()].sort(
       ([left], [right]) => (importOrder.get(left) ?? 0) - (importOrder.get(right) ?? 0)
