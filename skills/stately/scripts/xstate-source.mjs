@@ -1196,6 +1196,14 @@ function projectReturnSite(object) {
 }
 
 // packages/graph-tools/src/xstateSource.ts
+function machineSourceRange(node, file) {
+  let statement = node;
+  while (statement.parent && !import_typescript3.default.isSourceFile(statement.parent)) {
+    statement = statement.parent;
+  }
+  const target = import_typescript3.default.isSourceFile(statement.parent) ? statement : node;
+  return { start: target.getStart(file), end: target.getEnd() };
+}
 function sourceFile(source) {
   const file = import_typescript3.default.createSourceFile(
     "machine.ts",
@@ -5441,7 +5449,8 @@ function extractXStateMachineConfigEntries(source, options = {}) {
       }
       found.push({
         machineIndex: sourceMachineIndex,
-        config
+        config,
+        range: machineSourceRange(node, file)
       });
     }
     if (options.includeNested) import_typescript3.default.forEachChild(node, visit);
