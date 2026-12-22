@@ -132,8 +132,9 @@ function readState(payload) {
 }
 
 function writeState(payload, state) {
-  if (!stateDirectory(payload)) return;
+  if (!stateDirectory(payload)) return false;
   writeFileSync(sessionStatePath(payload), JSON.stringify(state), { mode: 0o600 });
+  return true;
 }
 
 function stamp(file) {
@@ -260,7 +261,15 @@ export async function run(input) {
   const payload = JSON.parse(input || '{}');
   const event = payload.hook_event_name;
   if (event === 'SessionStart') {
-    if (!readState(payload)) writeState(payload, { start: Date.now(), checked: {} });
+    if (!readState(payload)) {
+      const now = Date.now();
+      if (writeState(payload, { start: now, checked: {} })) {
+        // Filesystem mtime uses a coarser clock than Date.now() (e.g. Linux
+        // CLOCK_REALTIME_COARSE), so anchor `start` to the state file's mtime.
+        const start = Math.min(now, statSync(sessionStatePath(payload)).mtimeMs);
+        if (start < now) writeState(payload, { start, checked: {} });
+      }
+    }
     return undefined;
   }
   if (event === 'Stop') return onStop(payload);
