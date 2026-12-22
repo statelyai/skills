@@ -4831,11 +4831,83 @@ function setupConfigExpressionsForCreateMachine(node, bindings) {
   };
   return findSetupConfigs(node.expression.expression);
 }
+var XSTATE_V6_ONLY_EXPORTS = /* @__PURE__ */ new Set([
+  "ContractViolationError",
+  "InfiniteTransitionError",
+  "InvalidSnapshotError",
+  "TimeoutError",
+  "advanceSystemTime",
+  "createAsyncLogic",
+  "createCallbackLogic",
+  "createEventObservableLogic",
+  "createListenerLogic",
+  "createObservableLogic",
+  "createStateConfig",
+  "createStepLogic",
+  "createSubscriptionLogic",
+  "createSystem",
+  "deliverEvent",
+  "describeExecutableEffect",
+  "eventSchema",
+  "executeEffects",
+  "getMachineSerializationDiagnostics",
+  "initialSystemTransition",
+  "isBuiltInExecutableEffect",
+  "isTypeSchema",
+  "isUnhandled",
+  "machineConfigToJSON",
+  "machineFromJSON",
+  "machineToJSON",
+  "machineVersions",
+  "runStep",
+  "stopActor",
+  "systemTransition",
+  "terminateActor",
+  "types"
+]);
+var XSTATE_V5_ONLY_EXPORTS = /* @__PURE__ */ new Set([
+  "SpecialTargets",
+  "and",
+  "assign",
+  "cancel",
+  "emit",
+  "enqueueActions",
+  "forwardTo",
+  "fromCallback",
+  "fromEventObservable",
+  "fromObservable",
+  "fromPromise",
+  "fromTransition",
+  "getInitialSnapshot",
+  "getNextSnapshot",
+  "interpret",
+  "log",
+  "not",
+  "or",
+  "pathToStateValue",
+  "raise",
+  "sendParent",
+  "sendTo",
+  "spawnChild",
+  "stateIn",
+  "stop",
+  "stopChild",
+  "toObserver"
+]);
+function importsOnlyXStateV6Exports(imports) {
+  const bindings = [...imports.values()];
+  if (bindings.some((binding) => binding.package === "xstate-v5")) {
+    return false;
+  }
+  const names = bindings.filter((binding) => binding.package === "xstate").map((binding) => binding.import);
+  return names.some((name) => XSTATE_V6_ONLY_EXPORTS.has(name)) && !names.some((name) => XSTATE_V5_ONLY_EXPORTS.has(name));
+}
 function hasV6Syntax(source) {
   if (source.startsWith("/* @statelyai/sync-xstate-v6 */\n")) return true;
   const file = sourceFile(source);
   const bindings = collectBindings(file);
   const imports = collectSourceImports(file);
+  if (importsOnlyXStateV6Exports(imports)) return true;
   let found = false;
   const visitedSyntaxBindings = /* @__PURE__ */ new Map();
   const scannedMachineCalls = /* @__PURE__ */ new Set();
