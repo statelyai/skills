@@ -1122,6 +1122,7 @@ var XSTATE_V6_PARTIAL_TRANSITION_META = "@statelyai.xstate.v6.partialTransition"
 var XSTATE_V6_LEGACY_TRANSITION_META = "@statelyai.xstate.v6.legacyTransition";
 var SOURCE_SCOPE_META = "@statelyai.xstate.sourceScope";
 var XSTATE_V6_NAMED_ACTION_DELAY_MARKER = "/* @statelyai.xstate.v6.namedActionDelay */";
+var TARGET_GUARD_PREFIX = "inline:target:";
 
 // packages/graph-tools/src/machineProfile.ts
 var XSTATE_V6_UNRESOLVED_TARGET_META = "@statelyai.xstate.v6.unresolvedTarget";
@@ -2399,7 +2400,7 @@ function namedGuardFromCondition(text) {
     params: namedReferenceParams(call.arguments[1], /* @__PURE__ */ new Map())
   };
 }
-function guardFromConditions(conds, params) {
+function guardFromConditions(conds, params, prefix = "inline:") {
   const simplified = simplifyConditions(conds);
   if (simplified.length === 0) return void 0;
   const only = simplified.length === 1 ? simplified[0] : void 0;
@@ -2411,7 +2412,7 @@ function guardFromConditions(conds, params) {
     params,
     simplified.map(conditionText).join(" && ")
   );
-  return { type: `inline:${hashString(code)}`, code };
+  return { type: `${prefix}${hashString(code)}`, code };
 }
 function hasSpreadAssignment(node) {
   return node.properties.some((property) => import_typescript3.default.isSpreadAssignment(property));
@@ -2447,14 +2448,22 @@ function isConstInitializer(node) {
   const declaration = node.parent;
   return !import_typescript3.default.isFunctionDeclaration(node) && import_typescript3.default.isVariableDeclaration(declaration) && import_typescript3.default.isVariableDeclarationList(declaration.parent) && Boolean(declaration.parent.flags & import_typescript3.default.NodeFlags.Const);
 }
-function literalTargetHelper(binding) {
+function constArrowReturn(binding) {
   if (!import_typescript3.default.isArrowFunction(binding) || !isConstInitializer(binding) || binding.modifiers?.length || binding.parameters.some(
     (parameter) => !import_typescript3.default.isIdentifier(parameter.name) || parameter.initializer || parameter.dotDotDotToken
   ))
     return void 0;
-  const statement = import_typescript3.default.isBlock(binding.body) && binding.body.statements.length === 1 ? binding.body.statements[0] : void 0;
-  const returned = import_typescript3.default.isBlock(binding.body) ? statement && import_typescript3.default.isReturnStatement(statement) && statement.expression : binding.body;
-  const object = returned && unwrapExpression2(returned);
+  return singleReturnExpression(binding);
+}
+function singleReturnExpression(fn) {
+  if (!fn.body) return;
+  if (!import_typescript3.default.isBlock(fn.body)) return unwrapExpression2(fn.body);
+  const [statement] = fn.body.statements;
+  if (fn.body.statements.length === 1 && statement && import_typescript3.default.isReturnStatement(statement) && statement.expression)
+    return unwrapExpression2(statement.expression);
+}
+function literalTargetHelper(binding) {
+  const object = constArrowReturn(binding);
   const property = object && import_typescript3.default.isObjectLiteralExpression(object) && object.properties.length === 1 ? object.properties[0] : void 0;
   if (!object || !property?.name || propName(property.name) !== "target")
     return void 0;
@@ -2790,6 +2799,8 @@ function statementBranches(statements, bindings, enqName, prefixes = [{ conds: [
   for (const statement of statements) {
     const nextOpen = [];
     for (const prefix of open) {
+      if (analysis?.remainingSteps !== void 0 && --analysis.remainingSteps < 0)
+        return [{ ...prefix, unknown: true }];
       if (analysis && analysis.mode !== "projection" && import_typescript3.default.isFunctionDeclaration(statement)) {
         nextOpen.push(prefix);
         continue;
@@ -2982,13 +2993,17 @@ function statementBranches(statements, bindings, enqName, prefixes = [{ conds: [
             clause.statements,
             scopedBindings,
             enqName,
-            [{ ...prefix, conds: [...prefix.conds, ...conds] }]
+            [{ ...prefix, conds: [...prefix.conds, ...conds] }],
+            analysis
           );
           for (const branch of branches) {
             if ("result" in branch || branch.breaks) done.push(branch);
-            else nextOpen.push(branch);
+            else nextOpen.push({ ...branch, unknown: true });
           }
           if (ownCond) prior.push({ ...ownCond, negated: true });
+        }
+        if (!statement.caseBlock.clauses.some(import_typescript3.default.isDefaultClause)) {
+          nextOpen.push({ ...prefix, conds: [...prefix.conds, ...prior] });
         }
         continue;
       }
@@ -3411,6 +3426,165 @@ function computedReturnSites(fn, source, branches, transitions) {
     return sites;
   }
 }
+function inlineTargetHelper(fn, bindings) {
+  const object = singleReturnExpression(fn);
+  const parameter = fn.parameters[0]?.name;
+  if (!object || !import_typescript3.default.isObjectLiteralExpression(object) || fn.parameters[0]?.initializer || fn.modifiers?.some((m) => m.kind === import_typescript3.default.SyntaxKind.AsyncKeyword) || !parameter || !import_typescript3.default.isObjectBindingPattern(parameter) || object.properties.some(
+    (property2) => !import_typescript3.default.isPropertyAssignment(property2) || import_typescript3.default.isComputedPropertyName(property2.name)
+  ))
+    return;
+  const targets = object.properties.filter(
+    (p) => p.name && propName(p.name) === "target"
+  );
+  const property = targets[0];
+  if (targets.length !== 1 || !property || !import_typescript3.default.isPropertyAssignment(property))
+    return;
+  const call = unwrapExpression2(property.initializer);
+  if (!import_typescript3.default.isCallExpression(call) || !import_typescript3.default.isIdentifier(call.expression) || call.questionDotToken || call.arguments.length !== 1 || isShadowedWithinExpression(call.expression, fn.getSourceFile()))
+    return;
+  const helper = bindings.get(call.expression.text);
+  if (!helper || !(import_typescript3.default.isArrowFunction(helper) || import_typescript3.default.isFunctionExpression(helper) && !helper.asteriskToken && !helper.name) || helper.parameters.length !== 1)
+    return;
+  const arg = unwrapExpression2(call.arguments[0]);
+  let root = arg;
+  while (import_typescript3.default.isPropertyAccessExpression(root)) root = root.expression;
+  if (!import_typescript3.default.isIdentifier(root) || !["event", "context"].includes(root.text) || !parameter.elements.some(
+    (element) => import_typescript3.default.isIdentifier(element.name) && element.name.text === root.text && !element.initializer && !element.propertyName && !element.dotDotDotToken
+  ) || isShadowedWithinExpression(root, object))
+    return;
+  const input = helper.parameters[0];
+  if (!isConstInitializer(helper) || helper.modifiers?.length || !import_typescript3.default.isIdentifier(input.name) || input.initializer || input.dotDotDotToken)
+    return;
+  return inlineTargetBody(helper, input.name.text, arg, object, property);
+}
+function inlineTargetBody(helper, parameterName, arg, object, property) {
+  const factory = import_typescript3.default.factory;
+  const block = import_typescript3.default.isBlock(helper.body) ? helper.body : factory.createBlock([factory.createReturnStatement(helper.body)]);
+  const unsupported = /* @__PURE__ */ Symbol();
+  let scope = /* @__PURE__ */ new Map([[parameterName, arg]]);
+  let budget = 512;
+  let decisions = 32;
+  function charge(node) {
+    if (--budget < 0) throw unsupported;
+    import_typescript3.default.forEachChild(node, charge);
+  }
+  const transform = (context) => {
+    function expression(node) {
+      const value = unwrapExpression2(node);
+      if (import_typescript3.default.isIdentifier(value)) {
+        const bound = scope.get(value.text);
+        if (!bound) throw unsupported;
+        charge(bound);
+        return bound;
+      }
+      if (isStaticLiteral(value)) return value;
+      if (import_typescript3.default.isPropertyAccessExpression(value) && import_typescript3.default.isIdentifier(value.name))
+        return factory.updatePropertyAccessExpression(
+          value,
+          expression(value.expression),
+          value.name
+        );
+      if (import_typescript3.default.isPrefixUnaryExpression(value) && value.operator === import_typescript3.default.SyntaxKind.ExclamationToken)
+        return factory.updatePrefixUnaryExpression(
+          value,
+          expression(value.operand)
+        );
+      if (import_typescript3.default.isBinaryExpression(value) && (value.operatorToken.kind === import_typescript3.default.SyntaxKind.EqualsEqualsEqualsToken || value.operatorToken.kind === import_typescript3.default.SyntaxKind.ExclamationEqualsEqualsToken || value.operatorToken.kind === import_typescript3.default.SyntaxKind.LessThanToken || value.operatorToken.kind === import_typescript3.default.SyntaxKind.LessThanEqualsToken || value.operatorToken.kind === import_typescript3.default.SyntaxKind.GreaterThanToken || value.operatorToken.kind === import_typescript3.default.SyntaxKind.GreaterThanEqualsToken || value.operatorToken.kind === import_typescript3.default.SyntaxKind.AmpersandAmpersandToken || value.operatorToken.kind === import_typescript3.default.SyntaxKind.BarBarToken)) {
+        const binary = factory.createBinaryExpression(
+          expression(value.left),
+          value.operatorToken.kind,
+          expression(value.right)
+        );
+        return value.operatorToken.kind === import_typescript3.default.SyntaxKind.BarBarToken ? factory.createParenthesizedExpression(binary) : binary;
+      }
+      if (import_typescript3.default.isConditionalExpression(value) && --decisions >= 0)
+        return factory.updateConditionalExpression(
+          value,
+          expression(value.condition),
+          value.questionToken,
+          expression(value.whenTrue),
+          value.colonToken,
+          expression(value.whenFalse)
+        );
+      throw unsupported;
+    }
+    const visit = (node) => {
+      if (import_typescript3.default.isBlock(node)) {
+        const outer = scope;
+        scope = new Map(outer);
+        const result = import_typescript3.default.visitEachChild(node, visit, context);
+        scope = outer;
+        return result;
+      }
+      if (import_typescript3.default.isVariableStatement(node)) {
+        if (!(node.declarationList.flags & (import_typescript3.default.NodeFlags.Const | import_typescript3.default.NodeFlags.Let)) || !import_typescript3.default.isBlock(node.parent))
+          throw unsupported;
+        for (const decl of node.declarationList.declarations) {
+          if (!import_typescript3.default.isIdentifier(decl.name) || !decl.initializer || scope.has(decl.name.text))
+            throw unsupported;
+          scope.set(decl.name.text, expression(decl.initializer));
+        }
+        return void 0;
+      }
+      if (import_typescript3.default.isReturnStatement(node) && node.expression) {
+        const target = factory.updatePropertyAssignment(
+          property,
+          property.name,
+          expression(node.expression)
+        );
+        return factory.updateReturnStatement(
+          node,
+          factory.updateObjectLiteralExpression(
+            object,
+            object.properties.map(
+              (item) => item === property ? target : item
+            )
+          )
+        );
+      }
+      if (import_typescript3.default.isSwitchStatement(node)) {
+        const clauses = node.caseBlock.clauses;
+        if (clauses.some(
+          (clause, index) => import_typescript3.default.isDefaultClause(clause) ? index !== clauses.length - 1 : !isStaticLiteral(clause.expression)
+        ))
+          throw unsupported;
+      } else if (import_typescript3.default.isIfStatement(node) || import_typescript3.default.isCaseClause(node)) {
+        if (--decisions < 0) throw unsupported;
+      } else if (import_typescript3.default.isExpression(node)) {
+        return expression(node);
+      } else if (!import_typescript3.default.isCaseBlock(node) && !import_typescript3.default.isDefaultClause(node)) {
+        throw unsupported;
+      }
+      const updated = import_typescript3.default.visitEachChild(node, visit, context);
+      if (import_typescript3.default.isSwitchStatement(updated) && !import_typescript3.default.isIdentifier(updated.expression) && !import_typescript3.default.isPropertyAccessExpression(updated.expression)) {
+        return factory.updateSwitchStatement(
+          updated,
+          factory.createParenthesizedExpression(updated.expression),
+          updated.caseBlock
+        );
+      }
+      return updated;
+    };
+    return (root) => import_typescript3.default.visitNode(root, visit, import_typescript3.default.isBlock);
+  };
+  try {
+    charge(block);
+    const result = import_typescript3.default.transform(block, [transform]);
+    try {
+      const text = import_typescript3.default.createPrinter({ removeComments: true }).printNode(
+        import_typescript3.default.EmitHint.Unspecified,
+        result.transformed[0],
+        helper.getSourceFile()
+      );
+      const [statement] = sourceFile(text).statements;
+      return statement && import_typescript3.default.isBlock(statement) ? statement : void 0;
+    } finally {
+      result.dispose();
+    }
+  } catch (error) {
+    if (error !== unsupported) throw error;
+  }
+}
 function normalizeFunctionTransition(fn, bindings, depth, eventlessValue = false) {
   const moduleBindings = collectBindings(fn.getSourceFile());
   const projectionBindings = new Map(bindings);
@@ -3428,7 +3602,26 @@ function normalizeFunctionTransition(fn, bindings, depth, eventlessValue = false
     requiresPreservedFunctionScope(fn, bindings) || fn.parameters.some((parameter2) => parameter2.initializer) || fn.body && import_typescript3.default.isBlock(fn.body) && hasUnsafeVariableInitializer(fn.body)
   );
   const preserveTypeChecks = Boolean(fn.body && hasTypeCheckStatement(fn.body));
-  let branches = transitionTableBranches(fn, bindings, captures) ?? (import_typescript3.default.isArrowFunction(fn) && !import_typescript3.default.isBlock(fn.body) ? expressionBranches(fn.body, projectionBindings, depth + 1, resolve) : fn.body && import_typescript3.default.isBlock(fn.body) ? statementBranches(
+  const block = inlineTargetHelper(fn, moduleBindings);
+  let inlined;
+  if (block) {
+    const scope = new Map(projectionBindings);
+    for (const name of ["context", "event"]) {
+      if (bindingNameContains(fn.parameters[0].name, name)) scope.delete(name);
+    }
+    const projected = statementBranches(
+      block.statements,
+      scope,
+      enqueueParamName(fn),
+      void 0,
+      { ...analysis, remainingSteps: 512 }
+    );
+    if (projected.length && projected.every(
+      ({ unknown, result }) => !unknown && isRecordValue(result) && typeof result.target === "string"
+    ))
+      inlined = projected;
+  }
+  let branches = inlined ?? transitionTableBranches(fn, bindings, captures) ?? (import_typescript3.default.isArrowFunction(fn) && !import_typescript3.default.isBlock(fn.body) ? expressionBranches(fn.body, projectionBindings, depth + 1, resolve) : fn.body && import_typescript3.default.isBlock(fn.body) ? statementBranches(
     fn.body.statements,
     projectionBindings,
     enqueueParamName(fn),
@@ -3489,7 +3682,11 @@ function normalizeFunctionTransition(fn, bindings, depth, eventlessValue = false
         contextIdentity
       );
     }
-    const guard = guardFromConditions(branch.conds, guardParams(fn));
+    const guard = guardFromConditions(
+      branch.conds,
+      guardParams(fn),
+      inlined ? TARGET_GUARD_PREFIX : void 0
+    );
     return omitIdentityTransitionContext(
       guard ? { ...transition, guard } : transition,
       contextIdentity
@@ -3497,11 +3694,12 @@ function normalizeFunctionTransition(fn, bindings, depth, eventlessValue = false
   }).filter(
     (transition) => Boolean(transition)
   );
-  if (transitions.some(
+  if (inlined || transitions.some(
     (transition) => typeof transition !== "string" && "reject" in transition
   )) {
     const projected = transitions.map((transition, index) => {
-      const baseline = typeof transition === "string" ? { target: transition } : transition;
+      const baseline = typeof transition === "string" ? { target: transition } : { ...transition };
+      if (baseline.reenter === false) delete baseline.reenter;
       return {
         ...baseline,
         meta: {
