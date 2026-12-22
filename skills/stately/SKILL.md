@@ -37,9 +37,8 @@ Show every diagram in Stately: implicit-machine candidates, bug paths, check
 results, and scenarios. Use `visualize_machine` or `visualize_machines` for a
 link to an unsaved graph, `save_stately_models` and
 `save_stately_check_result` for saved ones, and `open_stately_editor` with
-`session.highlights` when the user asks to see a path on a saved model. A link
-in the answer is enough; open the editor only on request, and keep background
-documentation quiet. If a save the user asked for is not permitted or fails,
+`session.highlights` when the user asks to see a path on a saved model. Prefer an inline diagram for walkthroughs. Open the full editor only on
+request and keep background documentation quiet. If a save the user asked for is not permitted or fails,
 report any models the error lists as saved. For several remaining models, call
 `visualize_machines` in batches of up to 20. For one remaining model, call
 `visualize_machine`.
@@ -186,14 +185,33 @@ or actors.
 
 ## Show a state machine
 
-For “show me a state machine,” call `open_stately_editor` once with the saved
-`machineId` or a supplied `source: { format, content }`. Set
-`session: { view: "standalone", mode: "view" }` and add `session.simulation`
-when the event sequence is known. Start at step 0 unless the user specifies
-a different step. Use `read_stately_model` for background reads.
-Use the mapping workflow for requests to map application behavior.
-If the host lacks standalone editor options, use one available viewer and
-describe which presentation options its schema supports.
+For one supplied or newly authored machine, use `visualize_machine` once.
+For a saved machine, use `open_stately_editor` with its `machineId` and
+`session: { view: "standalone", mode: "view" }`. Add `session.simulation`
+when the event sequence is known. Start at step 0 unless asked otherwise.
+Use `read_stately_model` for background reads. Use the mapping workflow
+for requests to map application behavior.
+
+### Explain a bug or pull request
+
+1. Read the failing test or reproduction. Keep the states, transitions,
+   guards and event payloads that cause the problem. Preserve the runtime
+   profile. Distinguish the observed failure from the expected outcome.
+2. Use an XGraph copy. For source code, use `convert_machine` to get the
+   graph and its IDs. Add short notes to `graph.annotations` near the cause
+   and consequence. Each note needs a unique ID. Use the containing state
+   as `parentId` and the affected state or transition ID in `referenceIds`.
+   For example, a note beside state `B` inside `P` can use
+   `{"type":"node","id":"why","parentId":"P","content":"B has no children to exit.","data":{"referenceIds":["B"],"placement":"right"}}`.
+3. Call `visualize_machine` with `source: { format: "xgraph", content: graph }`
+   and `session: { simulation: { events: [{ type: "E" }] } }`, replacing
+   `E` with the actual events. Omit `workspaceId`. If the tool lacks
+   `session`, use `open_stately_editor` with the same source and session
+   when supported. Never save the annotated copy unless asked.
+4. Show the inline replay when supported. Tell the user what to inspect
+   after stepping forward. Provide the returned link if the host cannot
+   display the app. A replay uses the editor runtime. Verify the PR's
+   behavior against its tests before claiming the fix works.
 
 ## Visualize a TLA+ spec
 
@@ -244,9 +262,9 @@ input, and context from the model and source. Clarify ambiguous outcomes.
 - Explicit requests for highlighting or simulation override these wording
   conventions. They are not reserved phrases.
 
-Pass the selected saved `machineId` or supplied `source` and `session` to `open_stately_editor`. These
-options are session-only. Highlight groups replace the whole list; `[]` clears it.
-During simulation, normal current-step highlights replace custom annotations.
+Use `open_stately_editor` for a saved `machineId` or `visualize_machine` for a
+temporary `source`. Pass `session` to the selected tool. Highlight groups replace the whole list; `[]` clears it.
+Simulation highlights the current step. Attached XGraph notes stay visible.
 Opening a scenario loads its history for user navigation. Do not simulate clicks,
 add an autoplay loop, execute external actors, or wait for timers. Report replay
 diagnostics and the selected step. Ignored events count as steps, but do not prove
