@@ -1383,6 +1383,45 @@ function containsFunctionSyntax(node) {
     )
   );
 }
+function localComputation(value) {
+  if (isSafeInlineExpression(value)) return;
+  const handler = import_typescript3.default.findAncestor(value, import_typescript3.default.isFunctionLike);
+  if (!handler || !import_typescript3.default.isFunctionLike(handler)) return;
+  const param = handler.parameters[0]?.name;
+  if (!param || !import_typescript3.default.isObjectBindingPattern(param)) return;
+  const args = new Set(param.elements.flatMap(
+    (element) => import_typescript3.default.isIdentifier(element.name) && !element.initializer && !element.propertyName && !element.dotDotDotToken && ["context", "event"].includes(element.name.text) ? [element.name.text] : []
+  ));
+  const computation = computationScope(args);
+  if (computation.isSafeComputation(value) && !computation.usesRandom() && computation.hasHelpers())
+    return computation.scope(value.getText());
+}
+function destructuredRead(node) {
+  const block = import_typescript3.default.findAncestor(node, import_typescript3.default.isBlock);
+  if (!block || !import_typescript3.default.isBlock(block) || !block.statements.some((statement) => import_typescript3.default.isVariableStatement(statement) && statement.declarationList.declarations.some(
+    (declaration2) => import_typescript3.default.isObjectBindingPattern(declaration2.name)
+  ))) return;
+  const declaration = typeCheckerFor(node.getSourceFile()).getSymbolAtLocation(node)?.valueDeclaration;
+  if (!declaration || !import_typescript3.default.isBindingElement(declaration) || !import_typescript3.default.isObjectBindingPattern(declaration.parent) || declaration.dotDotDotToken || declaration.initializer || !import_typescript3.default.isIdentifier(declaration.name)) return;
+  const variable = declaration.parent.parent;
+  if (!import_typescript3.default.isVariableDeclaration(variable) || !variable.initializer || !isConstInitializer(variable.initializer) || variable.end > node.pos) return;
+  let root = variable.initializer;
+  while (import_typescript3.default.isPropertyAccessExpression(root) && !root.questionDotToken) root = root.expression;
+  if (!import_typescript3.default.isIdentifier(root) || !["context", "event"].includes(root.text)) return;
+  const owner = typeCheckerFor(root.getSourceFile()).getSymbolAtLocation(root)?.valueDeclaration;
+  if (!owner || !import_typescript3.default.isBindingElement(owner) || !import_typescript3.default.isParameter(owner.parent.parent) || owner.propertyName || owner.initializer || owner.dotDotDotToken) return;
+  const key = propName(declaration.propertyName ?? declaration.name);
+  if (key !== null) return `${variable.initializer.getText()}[${JSON.stringify(key)}]`;
+}
+function isHandlerGuardResult(value) {
+  if (!isConstInitializer(value) || !import_typescript3.default.isCallExpression(value) || !import_typescript3.default.isPropertyAccessExpression(value.expression) || !import_typescript3.default.isIdentifier(value.expression.expression) || value.expression.expression.text !== "guards" || !value.arguments.every(isSafeInlineExpression)) return false;
+  const block = value.parent.parent.parent.parent;
+  if (!import_typescript3.default.isBlock(block) || !import_typescript3.default.isFunctionLike(block.parent)) return false;
+  const param = block.parent.parameters[0]?.name;
+  return !!param && import_typescript3.default.isObjectBindingPattern(param) && param.elements.some(
+    (element) => !element.dotDotDotToken && !element.initializer && import_typescript3.default.isIdentifier(element.name) && element.name.text === "guards" && (!element.propertyName || propName(element.propertyName) === "guards")
+  );
+}
 function resolvedExpressionText(expression, bindings, resolving = /* @__PURE__ */ new Set()) {
   const source = expression.getSourceFile();
   const start = expression.getStart(source);
@@ -1390,7 +1429,16 @@ function resolvedExpressionText(expression, bindings, resolving = /* @__PURE__ *
   function visit(node) {
     if (import_typescript3.default.isIdentifier(node) && canReplaceIdentifier(node) && !isShadowedWithinExpression(node, expression)) {
       const binding = bindings.get(node.text);
-      if (binding && !import_typescript3.default.isFunctionDeclaration(binding) && isSafeInlineExpression(binding) && binding !== expression && !resolving.has(node.text)) {
+      const read = !binding ? destructuredRead(node) : isConstInitializer(binding) ? localComputation(binding) : void 0;
+      if (read) {
+        replacements.push({
+          start: node.getStart(source) - start,
+          end: node.getEnd() - start,
+          text: replacementText(node, read, node !== expression)
+        });
+        return;
+      }
+      if (binding && !import_typescript3.default.isFunctionDeclaration(binding) && (isSafeInlineExpression(binding) || isHandlerGuardResult(binding)) && binding !== expression && !resolving.has(node.text)) {
         const nextResolving = new Set(resolving).add(node.text);
         const resolved = resolvedExpressionText(
           binding,
@@ -1896,6 +1944,8 @@ function schemaExpressionToValue(node, bindings, imports, requireObject = false,
       requireObject
     );
     if (schema === null || typeof schema === "boolean") return null;
+    if (value.arguments.length === 0 && name.text === "email" && schema.type === "string")
+      return { ...schema, format: "email" };
     if (value.arguments.length === 0 && schema.type === "object") {
       if (name.text === "strict")
         return {
@@ -2073,8 +2123,10 @@ function schemasObjectToValue(node, bindings, imports) {
       for (const eventProperty of property.initializer.properties) {
         if (!import_typescript3.default.isPropertyAssignment(eventProperty)) continue;
         const eventType = propName(eventProperty.name);
+        const payload = unwrapExpression2(eventProperty.initializer);
+        const binding = import_typescript3.default.isIdentifier(payload) ? targetBinding(payload) : void 0;
         const schema2 = schemaExpressionToValue(
-          eventProperty.initializer,
+          binding && isConstInitializer(binding) && binding.getSourceFile() === payload.getSourceFile() && binding.end < payload.pos ? binding : payload,
           bindings,
           imports,
           key !== "children" && key !== "rejections"
@@ -2179,6 +2231,7 @@ function propertyContext(parent, key) {
       ...inherited,
       v6: parent.v6,
       implementationMap: true,
+      guardImplementation: key === "guards",
       actorImplementationMap: key === "actors" || key === "actorSources"
     };
   }
@@ -2187,6 +2240,7 @@ function propertyContext(parent, key) {
       ...inherited,
       v6: parent.v6,
       implementationValue: true,
+      guardImplementation: parent.guardImplementation,
       actorImplementationMap: parent.actorImplementationMap
     };
   }
@@ -2567,14 +2621,18 @@ function expressionBranches(expression, bindings, depth, resolveBranch, targetVa
   }
   if (import_typescript3.default.isConditionalExpression(node)) {
     const cond = resolvedExpressionText(node.condition, bindings);
+    const whenTrue = expressionBranches(
+      node.whenTrue,
+      bindings,
+      depth + 1,
+      resolveBranch,
+      targetValue
+    );
+    const preserveNegation = whenTrue.some(
+      (branch) => branch.result == null && !branch.actions.length
+    );
     return [
-      ...expressionBranches(
-        node.whenTrue,
-        bindings,
-        depth + 1,
-        resolveBranch,
-        targetValue
-      ).map((branch) => ({
+      ...whenTrue.map((branch) => ({
         ...branch,
         conds: [{ text: cond }, ...branch.conds]
       })),
@@ -2586,7 +2644,7 @@ function expressionBranches(expression, bindings, depth, resolveBranch, targetVa
         targetValue
       ).map((branch) => ({
         ...branch,
-        conds: [{ text: cond, negated: true }, ...branch.conds]
+        conds: [{ text: cond, negated: true, preserveNegation }, ...branch.conds]
       }))
     ];
   }
@@ -3953,10 +4011,16 @@ function computationScope(accepted) {
           "find",
           "at",
           "trim",
+          "toLowerCase",
+          "toUpperCase",
+          "includes",
           "substring",
           "toString",
           "isNaN",
           "round",
+          "sign",
+          "concat",
+          "slice",
           "min",
           "max",
           "random"
@@ -3983,7 +4047,12 @@ function computationScope(accepted) {
     if (import_typescript3.default.isIdentifier(node) && canReplaceIdentifier(node) && !isShadowedWithinExpression(node, root)) {
       if (["undefined", "Math", "Number"].includes(node.text))
         return !isShadowedWithinExpression(node, node.getSourceFile()) && !targetBinding(node);
-      return !local && accepted.has(node.text);
+      if (!local) return accepted.has(node.text);
+      const captured = targetBinding(node);
+      if (!captured || !isConstInitializer(captured) || !isStaticLiteral(unwrapExpression2(captured)))
+        return false;
+      helpers.set(node.text, `const ${node.text} = ${captured.getText()};`);
+      return true;
     }
     return !import_typescript3.default.forEachChild(
       node,
@@ -3994,7 +4063,7 @@ function computationScope(accepted) {
     return validateNode(node, root, local) && isReadOnlyComputation(node, true);
   }
   const scope = (expr) => "(() => {\n" + [...helpers.values(), ...locals].join("\n") + "\nreturn (" + expr + ");\n})()";
-  return { locals, scope, isSafeComputation, usesRandom: () => random };
+  return { locals, scope, isSafeComputation, usesRandom: () => random, hasHelpers: () => helpers.size > 0 };
 }
 function scopedContextBranches(fn) {
   const param = fn.parameters[0]?.name;
@@ -4071,7 +4140,7 @@ function scopedContextBranches(fn) {
       } else return;
     } else return;
   }
-  if (!locals.length || target && (!isSafeComputation(target) || usesRandom()) || !isSafeComputation(patch))
+  if (!locals.length || target && (!isSafeComputation(target) || usesRandom()) || !isSafeComputation(patch) || usesRandom())
     return;
   const branches = statementBranches(
     [...flow, last],
@@ -4367,6 +4436,12 @@ function normalizeFunctionTransition(fn, bindings, depth, eventlessValue = false
     else if (containsFunctionSyntax(binding) && !literalTargetHelper(binding))
       projectionBindings.delete(name);
   }
+  function writesOuterBinding(node) {
+    if (import_typescript3.default.isIdentifier(node) && canReplaceIdentifier(node) && isAssignmentTarget(node) && !isShadowedWithinExpression(node, fn))
+      return true;
+    return !!import_typescript3.default.forEachChild(node, writesOuterBinding);
+  }
+  if (fn.body && writesOuterBinding(fn.body)) return fallbackFunctionTransition(fn);
   const preservedSource = resolvedExpressionText(fn, captures);
   const resolve = resolveRejection(fn);
   let partial = false;
@@ -5064,6 +5139,28 @@ function expressionToValue(expression, bindings, context = {}, depth = 0) {
     }
   }
   if (context.implementationValue) {
+    let implementationSource2 = function(fn) {
+      const text = fn.getText();
+      const code = inlineCodeExpression(text, codeImportsForExpression(text, context.imports));
+      if (!context.v6 || !context.guardImplementation) return code;
+      const constants = /* @__PURE__ */ new Map();
+      function capture(child) {
+        if (import_typescript3.default.isTypeNode(child)) return;
+        if (import_typescript3.default.isIdentifier(child) && canReplaceIdentifier(child) && !isShadowedWithinExpression(child, fn)) {
+          const binding = scopedSourceBinding(child, child.text, bindings);
+          if (!binding || !isConstInitializer(binding) || binding.getSourceFile() !== fn.getSourceFile() || !isStaticLiteral(unwrapExpression2(binding))) return;
+          const value = jsonLiteralExpressionToValue(binding);
+          if (value === null || typeof value === "string" || typeof value === "boolean" || typeof value === "number" && Number.isFinite(value) && !Object.is(value, -0))
+            constants.set(child.text, value);
+          return;
+        }
+        import_typescript3.default.forEachChild(child, capture);
+      }
+      capture(fn);
+      if (constants.size) code.bindings = Object.fromEntries(constants);
+      return code;
+    };
+    var implementationSource = implementationSource2;
     if (import_typescript3.default.isIdentifier(node)) {
       if (context.preserveActorReferences && context.actorImplementationMap)
         return inlineCodeExpression(node.text);
@@ -5071,19 +5168,12 @@ function expressionToValue(expression, bindings, context = {}, depth = 0) {
       if (binding) {
         const unwrapped = import_typescript3.default.isFunctionDeclaration(binding) ? binding : unwrapExpression2(binding);
         if (hasLocalLexicalCapture(unwrapped)) return null;
-        const code = import_typescript3.default.isFunctionDeclaration(binding) ? binding.getText() : unwrapped.getText();
-        return inlineCodeExpression(
-          code,
-          codeImportsForExpression(code, context.imports)
-        );
+        return implementationSource2(unwrapped);
       }
       return void 0;
     }
     if (hasLocalLexicalCapture(node)) return null;
-    return inlineCodeExpression(
-      node.getText(),
-      codeImportsForExpression(node.getText(), context.imports)
-    );
+    return implementationSource2(node);
   }
   if (context.schemasValue) {
     if (import_typescript3.default.isIdentifier(node)) {
@@ -5205,7 +5295,8 @@ function expressionToValue(expression, bindings, context = {}, depth = 0) {
     } else if (!import_typescript3.default.isArrayLiteralExpression(node) || node.elements.some(
       (element) => import_typescript3.default.isSpreadElement(element) || import_typescript3.default.isOmittedExpression(element)
     )) {
-      return inlineCodeExpression(resolvedExpressionText(node, bindings));
+      const computation = context.v6 && localComputation(node);
+      return inlineCodeExpression(computation || resolvedExpressionText(node, bindings));
     }
   }
   if (context.transitionContext && !import_typescript3.default.isObjectLiteralExpression(node)) {
