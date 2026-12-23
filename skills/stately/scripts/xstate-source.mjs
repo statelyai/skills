@@ -4484,6 +4484,10 @@ function expressionToValue(expression, bindings, context = {}, depth = 0) {
         `Unsupported computed transition map "${node.expression.getText()}(...)". Source import does not execute code to discover state or event names. Provide an explicit object literal for states/on/after, or export the resolved machine configuration as JSON. Callback implementations require a compatible runtime and are not executable through a structural visualization.`
       );
     }
+    if (context.guardValue) {
+      const code = node.getText();
+      return { type: `inline:${hashString(code)}`, code };
+    }
     if (context.actionValue) {
       const choose = chooseActionFromEnqueueActions(node, bindings);
       if (choose) return choose;
