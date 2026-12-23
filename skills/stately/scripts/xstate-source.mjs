@@ -1327,9 +1327,12 @@ function replacementText(node, expression, nested = true) {
   return `(${expression})`;
 }
 function isSafeInlineExpression(expression) {
+  return isReadOnlyComputation(expression, false);
+}
+function isReadOnlyComputation(expression, allowCalls) {
   let safe = true;
   function visit(node) {
-    if (import_typescript3.default.isCallExpression(node) || import_typescript3.default.isNewExpression(node) || import_typescript3.default.isAwaitExpression(node) || import_typescript3.default.isYieldExpression(node) || import_typescript3.default.isDeleteExpression(node) || import_typescript3.default.isPostfixUnaryExpression(node) || import_typescript3.default.isPrefixUnaryExpression(node) && (node.operator === import_typescript3.default.SyntaxKind.PlusPlusToken || node.operator === import_typescript3.default.SyntaxKind.MinusMinusToken) || import_typescript3.default.isBinaryExpression(node) && node.operatorToken.kind >= import_typescript3.default.SyntaxKind.FirstAssignment && node.operatorToken.kind <= import_typescript3.default.SyntaxKind.LastAssignment) {
+    if (!allowCalls && import_typescript3.default.isCallExpression(node) || allowCalls && import_typescript3.default.isTaggedTemplateExpression(node) || import_typescript3.default.isNewExpression(node) || import_typescript3.default.isAwaitExpression(node) || import_typescript3.default.isYieldExpression(node) || import_typescript3.default.isDeleteExpression(node) || import_typescript3.default.isPostfixUnaryExpression(node) || import_typescript3.default.isPrefixUnaryExpression(node) && (node.operator === import_typescript3.default.SyntaxKind.PlusPlusToken || node.operator === import_typescript3.default.SyntaxKind.MinusMinusToken) || import_typescript3.default.isBinaryExpression(node) && node.operatorToken.kind >= import_typescript3.default.SyntaxKind.FirstAssignment && node.operatorToken.kind <= import_typescript3.default.SyntaxKind.LastAssignment) {
       safe = false;
       return;
     }
@@ -2258,7 +2261,11 @@ function propertyContext(parent, key) {
       eventlessValue: key === "always"
     };
   }
-  return { ...inherited, v6: parent.v6 };
+  return {
+    ...inherited,
+    v6: parent.v6,
+    initialContextField: parent.v6 && parent.machineContextValue
+  };
 }
 function functionMayReturnTarget(fn) {
   function expressionMayTarget(expression) {
@@ -2631,6 +2638,8 @@ function expressionBranches(expression, bindings, depth, resolveBranch, targetVa
     ];
   }
   if (import_typescript3.default.isObjectLiteralExpression(node)) {
+    const projected = resolveBranch?.object?.(node, bindings);
+    if (projected) return projected;
     const targetProperty = node.properties.find(
       (property) => import_typescript3.default.isPropertyAssignment(property) && propName(property.name) === "target"
     );
@@ -2689,7 +2698,10 @@ function mergeBranchPrefix(prefix, branch) {
   };
 }
 function expressionStatementAction(statement, enqName, bindings) {
-  const expression = unwrapExpression2(statement.expression);
+  return enqueueAction(statement.expression, enqName, bindings);
+}
+function enqueueAction(inputExpression, enqName, bindings) {
+  const expression = unwrapExpression2(inputExpression);
   if (!import_typescript3.default.isCallExpression(expression)) return null;
   const callee = expression.expression;
   if (import_typescript3.default.isIdentifier(callee) && callee.text === enqName) {
@@ -3294,6 +3306,12 @@ function projectReturnedTargets(fn, bindings, source) {
       partial = true;
       continue;
     }
+    if (!usesHelper) {
+      const origin = branch.origin;
+      if (!origin) continue;
+      const literal = import_typescript3.default.isObjectLiteralExpression(origin) ? !hasSpreadAssignment(origin) && objectLiteralProperty(origin, "target") : origin;
+      if (!literal || !import_typescript3.default.isExpression(literal) || !import_typescript3.default.isStringLiteralLike(unwrapExpression2(literal))) continue;
+    }
     const key = JSON.stringify([
       branch.returnPath ?? branch.origin?.pos,
       target,
@@ -3310,7 +3328,7 @@ function projectReturnedTargets(fn, bindings, source) {
       });
     }
   }
-  if (byReturn.size === 0 || !usesHelper) {
+  if (byReturn.size === 0 || !usesHelper && !partial) {
     return fallbackFunctionTransition(fn, source);
   }
   const transitions = [...byReturn.values()].map(
@@ -3426,10 +3444,282 @@ function computedReturnSites(fn, source, branches, transitions) {
     return sites;
   }
 }
-function inlineTargetHelper(fn, bindings) {
-  const object = singleReturnExpression(fn);
+var targetDependencies = /* @__PURE__ */ new WeakMap();
+function bindTargetImports(root, resolve) {
+  const files = /* @__PURE__ */ new Map();
+  function bind(file, uri) {
+    targetDependencies.set(file, {
+      callers: /* @__PURE__ */ new Set(),
+      resolve(specifier) {
+        if (!specifier.startsWith(".")) return;
+        const document = resolve(uri, specifier);
+        if (!document) return;
+        const cached = files.get(document.uri);
+        if (cached) {
+          targetDependencies.get(cached).callers.add(file);
+          return cached;
+        }
+        const dependency = sourceFile(document.text);
+        files.set(document.uri, dependency);
+        bind(dependency, document.uri);
+        targetDependencies.get(dependency).callers.add(file);
+        return dependency;
+      }
+    });
+  }
+  bind(root);
+}
+function targetBinding(reference) {
+  const file = reference.getSourceFile();
+  if (isShadowedWithinExpression(reference, file)) return;
+  const local = collectBindings(file).get(reference.text);
+  if (local) return local;
+  const imported = collectSourceImports(file).get(reference.text);
+  if (!imported || imported.typeOnly || imported.importKind !== "named") return;
+  const dependency = targetDependencies.get(file)?.resolve(imported.package);
+  if (!dependency) return;
+  const binding = collectBindings(dependency).get(imported.import);
+  if (!binding) return;
+  if (!import_typescript3.default.isFunctionDeclaration(binding) && !isConstInitializer(binding))
+    return;
+  const statement = import_typescript3.default.isFunctionDeclaration(binding) ? binding : binding.parent.parent.parent;
+  if (!import_typescript3.default.isFunctionDeclaration(statement) && !import_typescript3.default.isVariableStatement(statement))
+    return;
+  const modifiers = import_typescript3.default.getModifiers(statement);
+  if (modifiers?.some((m) => m.kind === import_typescript3.default.SyntaxKind.ExportKeyword) && !modifiers.some((m) => m.kind === import_typescript3.default.SyntaxKind.DefaultKeyword))
+    return binding;
+}
+function hasUnsafeUse(file, name, table) {
+  function visit(node) {
+    if (import_typescript3.default.isTypeNode(node) || import_typescript3.default.isImportDeclaration(node) || import_typescript3.default.isExportDeclaration(node))
+      return;
+    if (import_typescript3.default.isIdentifier(node) && node.text === name && canReplaceIdentifier(node)) {
+      if (table ? !isMemberRead(node, table) : isAssignmentTarget(node))
+        return true;
+    }
+    return import_typescript3.default.forEachChild(node, visit);
+  }
+  return visit(file);
+}
+function tableEscapes(binding, name) {
+  const file = binding.getSourceFile();
+  if (hasUnsafeUse(file, name, binding)) return true;
+  const seen = /* @__PURE__ */ new Set();
+  function inspect(dependency) {
+    if (seen.has(dependency)) return false;
+    seen.add(dependency);
+    for (const caller of targetDependencies.get(dependency)?.callers ?? []) {
+      for (const [local, imported] of collectSourceImports(caller)) {
+        if (imported.import === name && !imported.typeOnly && targetDependencies.get(caller)?.resolve(imported.package) === file && hasUnsafeUse(caller, local, binding))
+          return true;
+      }
+      if (inspect(caller)) return true;
+    }
+    return false;
+  }
+  return inspect(file);
+}
+var MAX_TARGET_BRANCHES = 64;
+function tableBranches(access, key, fallback) {
+  const ref = unwrapExpression2(access.expression);
+  const binding = import_typescript3.default.isIdentifier(ref) ? targetBinding(ref) : ref;
+  if (!binding || import_typescript3.default.isFunctionDeclaration(binding)) return;
+  if (import_typescript3.default.isIdentifier(ref)) {
+    if (!isConstInitializer(binding) || !import_typescript3.default.isVariableDeclaration(binding.parent) || !import_typescript3.default.isIdentifier(binding.parent.name) || tableEscapes(binding, binding.parent.name.text))
+      return;
+  }
+  const object = unwrapExpression2(binding);
+  if (!import_typescript3.default.isObjectLiteralExpression(object) || !object.properties.length || object.properties.length + Number(fallback !== void 0) > MAX_TARGET_BRANCHES)
+    return;
+  const entries = /* @__PURE__ */ new Map();
+  for (const field of object.properties) {
+    if (!import_typescript3.default.isPropertyAssignment(field) || import_typescript3.default.isComputedPropertyName(field.name))
+      return;
+    const name = propName(field.name);
+    const value = unwrapExpression2(field.initializer);
+    if (name === null || name === "__proto__" || entries.has(name) || !import_typescript3.default.isStringLiteralLike(value) || !value.text)
+      return;
+    entries.set(name, value.text);
+  }
+  const conditions = [...entries.keys()].map(
+    (name) => `String(${key}) === ${JSON.stringify(name)}`
+  );
+  const branches = [...entries.values()].map((target, i) => ({
+    conds: [{ text: conditions[i] }],
+    target
+  }));
+  if (fallback !== void 0) {
+    branches.push({
+      conds: [
+        { text: `!(${conditions.join(" || ")}) && !(String(${key}) in {})` }
+      ],
+      target: fallback
+    });
+  }
+  return branches;
+}
+function templateBranches(fn, parameter, object, target, bindings) {
+  const span = target.templateSpans[0];
+  if (!span || target.templateSpans.length !== 1 || !import_typescript3.default.isPropertyAccessExpression(span.expression))
+    return;
+  const access = span.expression;
+  const field = fn.parent;
+  if (!import_typescript3.default.isPropertyAssignment(field) || !import_typescript3.default.isObjectLiteralExpression(field.parent))
+    return;
+  const on = field.parent.parent;
+  if (!import_typescript3.default.isPropertyAssignment(on) || propName(on.name) !== "on" || import_typescript3.default.isIdentifier(access.expression) && isShadowedWithinExpression(access.expression, fn.body) && access.expression.text === "event")
+    return;
+  const children = objectLiteralProperty(on.parent, "states");
+  if (!children || !import_typescript3.default.isObjectLiteralExpression(children) || !target.head.text.startsWith("."))
+    return;
+  let values;
+  if (import_typescript3.default.isIdentifier(access.expression) && access.expression.text === "event" && parameter.elements.some(
+    (e) => import_typescript3.default.isIdentifier(e.name) && e.name.text === "event" && !e.propertyName && !e.initializer && !e.dotDotDotToken
+  )) {
+    let parent = on;
+    while (!import_typescript3.default.isSourceFile(parent) && !import_typescript3.default.isCallExpression(parent))
+      parent = parent.parent;
+    if (!import_typescript3.default.isCallExpression(parent) || !import_typescript3.default.isPropertyAccessExpression(parent.expression) || parent.expression.name.text !== "createMachine")
+      return;
+    const setup = parent.expression.expression;
+    if (!import_typescript3.default.isCallExpression(setup) || !setup.arguments[0]) return;
+    const schemas = objectLiteralProperty(setup.arguments[0], "schemas");
+    const events = schemas && objectLiteralProperty(schemas, "events");
+    const event = events && objectLiteralProperty(events, propName(field.name) ?? "");
+    const schema = event && typesCallSchema(
+      event,
+      collectSchemaTypeBindings(fn.getSourceFile()),
+      collectSourceImports(fn.getSourceFile())
+    );
+    if (!schema || typeof schema !== "object" || !schema.required?.includes(access.name.text))
+      return;
+    const property = schema.properties?.[access.name.text];
+    if (property && typeof property === "object")
+      values = property.enum ?? (property.const !== void 0 ? [property.const] : void 0);
+  } else {
+    const type = typeCheckerFor(fn.getSourceFile()).getTypeAtLocation(access);
+    values = (type.isUnion() ? type.types : [type]).map(
+      (t) => t.isStringLiteral() ? t.value : void 0
+    );
+  }
+  if (!values?.length || values.length > MAX_TARGET_BRANCHES) return;
+  const branches = [];
+  for (const value of values) {
+    if (typeof value !== "string") return;
+    const destination = target.head.text + value + span.literal.text;
+    if (!objectLiteralProperty(children, destination.slice(1))) return;
+    branches.push({
+      conds: [
+        {
+          text: resolvedExpressionText(access, bindings) + " === " + JSON.stringify(value)
+        }
+      ],
+      actions: [],
+      result: objectLiteralToValue(
+        object,
+        bindings,
+        { v6: true, transitionValue: true },
+        0,
+        /* @__PURE__ */ new Map([["target", destination]])
+      )
+    });
+  }
+  return branches;
+}
+function transitionHelperBranches(call, scope) {
+  if (!import_typescript3.default.isIdentifier(call.expression) || call.questionDotToken) return;
+  const helper = targetBinding(call.expression);
+  if (!helper || !isFunctionBinding(helper) || !helper.body || !import_typescript3.default.isFunctionDeclaration(helper) && !isConstInitializer(helper) || "asteriskToken" in helper && helper.asteriskToken || helper.modifiers?.some((m) => m.kind === import_typescript3.default.SyntaxKind.AsyncKeyword) || helper.parameters.length !== call.arguments.length || import_typescript3.default.isFunctionDeclaration(helper) && helper.name && hasUnsafeUse(helper.getSourceFile(), helper.name.text))
+    return;
+  const locals = new Map(
+    [...collectBindings(helper.getSourceFile())].filter(
+      ([, binding]) => isConstInitializer(binding) && isSafeInlineExpression(binding)
+    )
+  );
+  for (const [i, p] of helper.parameters.entries()) {
+    const arg = call.arguments[i];
+    if (import_typescript3.default.isObjectBindingPattern(p.name) && import_typescript3.default.isObjectLiteralExpression(arg) && !p.initializer && !p.dotDotDotToken && p.name.elements.length === arg.properties.length && p.name.elements.every((e, i2) => {
+      const prop = arg.properties[i2];
+      return import_typescript3.default.isIdentifier(e.name) && !e.initializer && !e.propertyName && !e.dotDotDotToken && prop && import_typescript3.default.isShorthandPropertyAssignment(prop) && prop.name.text === e.name.text;
+    })) {
+      for (const e of p.name.elements) locals.delete(e.name.getText());
+      continue;
+    }
+    if (!import_typescript3.default.isIdentifier(p.name) || p.initializer || p.dotDotDotToken || !isSafeInlineExpression(arg) || import_typescript3.default.isSpreadElement(arg))
+      return;
+    const bound = import_typescript3.default.isIdentifier(arg) && scope.get(arg.text);
+    if (bound && (!isConstInitializer(bound) || !isSafeInlineExpression(bound)))
+      return;
+    locals.delete(p.name.text);
+    if (import_typescript3.default.isIdentifier(arg) && arg.text === p.name.text && !bound) continue;
+    locals.set(
+      p.name.text,
+      bound && !import_typescript3.default.isFunctionDeclaration(bound) ? bound : arg
+    );
+  }
+  const body = helper.body;
+  const validResult = (expr) => {
+    const node = unwrapExpression2(expr);
+    if (isUndefinedExpression(node)) return true;
+    if (import_typescript3.default.isConditionalExpression(node))
+      return validResult(node.whenTrue) && validResult(node.whenFalse);
+    return import_typescript3.default.isObjectLiteralExpression(node) && isSafeInlineExpression(node) && node.properties.every(
+      (p) => (import_typescript3.default.isPropertyAssignment(p) || import_typescript3.default.isShorthandPropertyAssignment(p)) && !import_typescript3.default.isComputedPropertyName(p.name)
+    );
+  };
+  const validStatement = (stmt) => {
+    if (import_typescript3.default.isReturnStatement(stmt))
+      return !stmt.expression || validResult(stmt.expression);
+    if (import_typescript3.default.isBlock(stmt)) return stmt.statements.every(validStatement);
+    if (!import_typescript3.default.isIfStatement(stmt)) return false;
+    return isSafeInlineExpression(stmt.expression) && validStatement(stmt.thenStatement) && (!stmt.elseStatement || validStatement(stmt.elseStatement));
+  };
+  let branches;
+  if (import_typescript3.default.isBlock(body)) {
+    let start = 0;
+    for (const stmt of body.statements) {
+      if (!import_typescript3.default.isVariableStatement(stmt)) break;
+      for (const d of stmt.declarationList.declarations) {
+        if (!import_typescript3.default.isIdentifier(d.name) || !d.initializer || !isConstInitializer(d.initializer) || !isSafeInlineExpression(d.initializer))
+          return;
+        locals.set(d.name.text, d.initializer);
+      }
+      start++;
+    }
+    const statements = body.statements.slice(start);
+    if (!statements.every(validStatement)) return;
+    branches = statementBranches(statements, locals, "", void 0, {
+      mode: "projection",
+      resolve: () => void 0,
+      remainingSteps: 512
+    });
+  } else {
+    if (!validResult(body)) return;
+    branches = expressionBranches(body, locals, 0);
+  }
+  for (const branch of branches) {
+    if (!isRecordValue(branch.result) || !isCodeExpression(branch.result.context))
+      continue;
+    const patch = locals.get(branch.result.context.expr);
+    if (!patch || !import_typescript3.default.isObjectLiteralExpression(patch) || hasSpreadAssignment(patch))
+      return;
+    branch.result.context = objectLiteralToValue(
+      patch,
+      locals,
+      { v6: true, assignmentMap: true, transitionContext: true },
+      0
+    );
+  }
+  if (branches.some(
+    (b) => isRecordValue(b.result) && b.result.context !== void 0
+  ) && branches.every(
+    ({ result, unknown }) => !unknown && (result === void 0 || isRecordValue(result) && (typeof result.target === "string" || result.target === void 0 && result.context !== void 0))
+  ))
+    return branches;
+}
+function inlineTargetHelper(fn, bindings, object) {
   const parameter = fn.parameters[0]?.name;
-  if (!object || !import_typescript3.default.isObjectLiteralExpression(object) || fn.parameters[0]?.initializer || fn.modifiers?.some((m) => m.kind === import_typescript3.default.SyntaxKind.AsyncKeyword) || !parameter || !import_typescript3.default.isObjectBindingPattern(parameter) || object.properties.some(
+  if (fn.parameters[0]?.initializer || fn.modifiers?.some((m) => m.kind === import_typescript3.default.SyntaxKind.AsyncKeyword) || !parameter || !import_typescript3.default.isObjectBindingPattern(parameter) || object.properties.some(
     (property2) => !import_typescript3.default.isPropertyAssignment(property2) || import_typescript3.default.isComputedPropertyName(property2.name)
   ))
     return;
@@ -3439,27 +3729,88 @@ function inlineTargetHelper(fn, bindings) {
   const property = targets[0];
   if (targets.length !== 1 || !property || !import_typescript3.default.isPropertyAssignment(property))
     return;
-  const call = unwrapExpression2(property.initializer);
-  if (!import_typescript3.default.isCallExpression(call) || !import_typescript3.default.isIdentifier(call.expression) || call.questionDotToken || call.arguments.length !== 1 || isShadowedWithinExpression(call.expression, fn.getSourceFile()))
-    return;
-  const helper = bindings.get(call.expression.text);
-  if (!helper || !(import_typescript3.default.isArrowFunction(helper) || import_typescript3.default.isFunctionExpression(helper) && !helper.asteriskToken && !helper.name) || helper.parameters.length !== 1)
-    return;
-  const arg = unwrapExpression2(call.arguments[0]);
+  const target = unwrapExpression2(property.initializer);
+  if (import_typescript3.default.isTemplateExpression(target))
+    return templateBranches(fn, parameter, object, target, bindings);
+  const lookup = lookupTarget(target);
+  const key = lookup?.access.argumentExpression ?? (import_typescript3.default.isCallExpression(target) && target.arguments.length === 1 ? target.arguments[0] : void 0);
+  if (!key) return;
+  const arg = unwrapExpression2(key);
   let root = arg;
-  while (import_typescript3.default.isPropertyAccessExpression(root)) root = root.expression;
+  for (let i = 0; i < 8; i++) {
+    while (import_typescript3.default.isPropertyAccessExpression(root)) root = root.expression;
+    if (!import_typescript3.default.isIdentifier(root) || ["event", "context"].includes(root.text))
+      break;
+    const alias = bindings.get(root.text);
+    if (!alias || !isConstInitializer(alias) || alias.pos < fn.pos || alias.end > arg.pos)
+      return;
+    root = unwrapExpression2(alias);
+  }
   if (!import_typescript3.default.isIdentifier(root) || !["event", "context"].includes(root.text) || !parameter.elements.some(
     (element) => import_typescript3.default.isIdentifier(element.name) && element.name.text === root.text && !element.initializer && !element.propertyName && !element.dotDotDotToken
-  ) || isShadowedWithinExpression(root, object))
+  ) || isShadowedWithinExpression(root, fn.body))
     return;
-  const input = helper.parameters[0];
-  if (!isConstInitializer(helper) || helper.modifiers?.length || !import_typescript3.default.isIdentifier(input.name) || input.initializer || input.dotDotDotToken)
-    return;
-  return inlineTargetBody(helper, input.name.text, arg, object, property);
+  let current = target;
+  let inputName;
+  for (let depth = 0; depth <= 8; depth++) {
+    const table = lookupTarget(current);
+    if (table) {
+      const index = unwrapExpression2(table.access.argumentExpression);
+      if (inputName && (!import_typescript3.default.isIdentifier(index) || index.text !== inputName))
+        return;
+      const paths = tableBranches(
+        table.access,
+        resolvedExpressionText(arg, bindings),
+        table.fallback
+      );
+      return paths?.map(({ conds, target: target2 }) => ({
+        conds,
+        actions: [],
+        result: objectLiteralToValue(
+          object,
+          bindings,
+          { v6: true, transitionValue: true },
+          0,
+          /* @__PURE__ */ new Map([["target", target2]])
+        )
+      }));
+    }
+    if (!import_typescript3.default.isCallExpression(current) || !import_typescript3.default.isIdentifier(current.expression) || current.questionDotToken || current.arguments.length !== 1)
+      return;
+    const actual = unwrapExpression2(current.arguments[0]);
+    if (inputName && (!import_typescript3.default.isIdentifier(actual) || actual.text !== inputName))
+      return;
+    const helper = targetBinding(current.expression);
+    if (!helper || !(import_typescript3.default.isFunctionDeclaration(helper) || (import_typescript3.default.isArrowFunction(helper) || import_typescript3.default.isFunctionExpression(helper) && !helper.name) && isConstInitializer(helper)) || !helper.body || helper.asteriskToken || helper.parameters.length !== 1 || helper.modifiers?.some((m) => m.kind === import_typescript3.default.SyntaxKind.AsyncKeyword))
+      return;
+    if (import_typescript3.default.isFunctionDeclaration(helper) && helper.name && hasUnsafeUse(helper.getSourceFile(), helper.name.text))
+      return;
+    const input = helper.parameters[0];
+    if (!import_typescript3.default.isIdentifier(input.name) || input.initializer || input.dotDotDotToken)
+      return;
+    inputName = input.name.text;
+    const returned = singleReturnExpression(helper);
+    if (returned && (import_typescript3.default.isCallExpression(returned) || lookupTarget(returned))) {
+      current = returned;
+      continue;
+    }
+    if (import_typescript3.default.isFunctionDeclaration(helper) && helper.getSourceFile() === fn.getSourceFile())
+      return;
+    return inlineTargetBody(helper.body, inputName, arg, object, property);
+  }
 }
-function inlineTargetBody(helper, parameterName, arg, object, property) {
+function lookupTarget(node) {
+  if (import_typescript3.default.isElementAccessExpression(node)) return { access: node };
+  if (!import_typescript3.default.isBinaryExpression(node) || node.operatorToken.kind !== import_typescript3.default.SyntaxKind.QuestionQuestionToken && node.operatorToken.kind !== import_typescript3.default.SyntaxKind.BarBarToken)
+    return;
+  const access = unwrapExpression2(node.left);
+  const fallback = unwrapExpression2(node.right);
+  if (import_typescript3.default.isElementAccessExpression(access) && import_typescript3.default.isStringLiteralLike(fallback) && fallback.text)
+    return { access, fallback: fallback.text };
+}
+function inlineTargetBody(body, parameterName, arg, object, property) {
   const factory = import_typescript3.default.factory;
-  const block = import_typescript3.default.isBlock(helper.body) ? helper.body : factory.createBlock([factory.createReturnStatement(helper.body)]);
+  const block = import_typescript3.default.isBlock(body) ? body : factory.createBlock([factory.createReturnStatement(body)]);
   const unsupported = /* @__PURE__ */ Symbol();
   let scope = /* @__PURE__ */ new Map([[parameterName, arg]]);
   let budget = 512;
@@ -3574,7 +3925,7 @@ function inlineTargetBody(helper, parameterName, arg, object, property) {
       const text = import_typescript3.default.createPrinter({ removeComments: true }).printNode(
         import_typescript3.default.EmitHint.Unspecified,
         result.transformed[0],
-        helper.getSourceFile()
+        body.getSourceFile()
       );
       const [statement] = sourceFile(text).statements;
       return statement && import_typescript3.default.isBlock(statement) ? statement : void 0;
@@ -3584,6 +3935,428 @@ function inlineTargetBody(helper, parameterName, arg, object, property) {
   } catch (error) {
     if (error !== unsupported) throw error;
   }
+}
+function computationScope(accepted) {
+  const helpers = /* @__PURE__ */ new Map();
+  const locals = [];
+  let budget = 512;
+  let random = false;
+  function validateNode(node, root, local = false) {
+    if (--budget < 0) return false;
+    if (import_typescript3.default.isTypeNode(node)) return true;
+    if (import_typescript3.default.isIterationStatement(node, false) || import_typescript3.default.isThrowStatement(node) || import_typescript3.default.isTryStatement(node) || import_typescript3.default.isClassExpression(node) || import_typescript3.default.isFunctionDeclaration(node) || import_typescript3.default.isFunctionExpression(node) || node.kind === import_typescript3.default.SyntaxKind.ThisKeyword)
+      return false;
+    if (import_typescript3.default.isCallExpression(node)) {
+      const callee = node.expression;
+      if (import_typescript3.default.isPropertyAccessExpression(callee)) {
+        if (![
+          "find",
+          "at",
+          "trim",
+          "substring",
+          "toString",
+          "isNaN",
+          "round",
+          "min",
+          "max",
+          "random"
+        ].includes(callee.name.text))
+          return false;
+        if (callee.name.text === "random") random = true;
+      } else if (!import_typescript3.default.isIdentifier(callee)) return false;
+      else if (callee.text !== "Number") {
+        if (local || accepted.has(callee.text)) return false;
+        const helper = targetBinding(callee);
+        if (!helper || !isFunctionBinding(helper) || !helper.body || "asteriskToken" in helper && helper.asteriskToken || !import_typescript3.default.isFunctionDeclaration(helper) && !isConstInitializer(helper) || import_typescript3.default.isFunctionDeclaration(helper) && hasUnsafeUse(helper.getSourceFile(), callee.text) || helper.modifiers?.some(
+          (m) => m.kind === import_typescript3.default.SyntaxKind.AsyncKeyword
+        ) || !helper.parameters.every(
+          (p) => import_typescript3.default.isIdentifier(p.name) && !p.initializer && !p.dotDotDotToken
+        ) || !isSafeComputation(helper.body, helper, true))
+          return false;
+        helpers.set(
+          callee.text,
+          `const ${callee.text} = ${helper.getText().replace(/^export\s+/, "")};`
+        );
+        return node.arguments.every((a) => validateNode(a, root));
+      }
+    }
+    if (import_typescript3.default.isIdentifier(node) && canReplaceIdentifier(node) && !isShadowedWithinExpression(node, root)) {
+      if (["undefined", "Math", "Number"].includes(node.text))
+        return !isShadowedWithinExpression(node, node.getSourceFile()) && !targetBinding(node);
+      return !local && accepted.has(node.text);
+    }
+    return !import_typescript3.default.forEachChild(
+      node,
+      (c) => !validateNode(c, root, local) || void 0
+    );
+  }
+  function isSafeComputation(node, root = node, local = false) {
+    return validateNode(node, root, local) && isReadOnlyComputation(node, true);
+  }
+  const scope = (expr) => "(() => {\n" + [...helpers.values(), ...locals].join("\n") + "\nreturn (" + expr + ");\n})()";
+  return { locals, scope, isSafeComputation, usesRandom: () => random };
+}
+function scopedContextBranches(fn) {
+  const param = fn.parameters[0]?.name;
+  if (!fn.body || !import_typescript3.default.isBlock(fn.body) || !param || !import_typescript3.default.isObjectBindingPattern(param) || fn.parameters[0]?.initializer || fn.modifiers?.some((m) => m.kind === import_typescript3.default.SyntaxKind.AsyncKeyword) || param.elements.some(
+    (e) => !import_typescript3.default.isIdentifier(e.name) || e.propertyName || e.initializer || e.dotDotDotToken
+  ))
+    return;
+  const statements = fn.body.statements;
+  const last = statements.at(-1);
+  if (!last || !import_typescript3.default.isReturnStatement(last) || !last.expression) return;
+  const result = unwrapExpression2(last.expression);
+  if (!import_typescript3.default.isObjectLiteralExpression(result) || result.properties.some(
+    (p) => !import_typescript3.default.isPropertyAssignment(p) || import_typescript3.default.isComputedPropertyName(p.name) || !["target", "context", "reenter"].includes(propName(p.name) ?? "")
+  ))
+    return;
+  const patch = objectLiteralProperty(result, "context");
+  if (!patch || !import_typescript3.default.isObjectLiteralExpression(patch)) return;
+  const reenter = objectLiteralProperty(result, "reenter");
+  if (reenter && reenter.kind !== import_typescript3.default.SyntaxKind.TrueKeyword && reenter.kind !== import_typescript3.default.SyntaxKind.FalseKeyword)
+    return;
+  const target = objectLiteralProperty(result, "target");
+  const accepted = new Set(
+    param.elements.map((e) => e.name.getText()).filter((n) => ["context", "event"].includes(n))
+  );
+  const { locals, scope, isSafeComputation, usesRandom } = computationScope(accepted);
+  const arrays = /* @__PURE__ */ new Set();
+  const conditions = /* @__PURE__ */ new Map();
+  let manual = false;
+  const flow = [];
+  const actions = [];
+  const enq = fn.parameters[1]?.name;
+  const isEnqueue = (s) => enq && import_typescript3.default.isIdentifier(enq) && import_typescript3.default.isExpressionStatement(s) && import_typescript3.default.isCallExpression(s.expression) && import_typescript3.default.isIdentifier(s.expression.expression) && s.expression.expression.text === enq.text && !s.expression.questionDotToken && s.expression.arguments.every(isSafeInlineExpression);
+  for (const stmt of statements.slice(0, -1)) {
+    if (actions.length) return;
+    if (import_typescript3.default.isVariableStatement(stmt)) {
+      for (const d of stmt.declarationList.declarations) {
+        if (!import_typescript3.default.isIdentifier(d.name) || !d.initializer || !isConstInitializer(d.initializer) || !isSafeComputation(d.initializer))
+          return;
+        accepted.add(d.name.text);
+        if (import_typescript3.default.isArrayLiteralExpression(d.initializer)) arrays.add(d.name.text);
+        locals.push(`const ${d.getText()};`);
+      }
+    } else if (import_typescript3.default.isIfStatement(stmt)) {
+      const then = import_typescript3.default.isBlock(stmt.thenStatement) ? stmt.thenStatement.statements : [stmt.thenStatement];
+      const end = then.at(-1);
+      if (stmt.elseStatement || !end || !import_typescript3.default.isReturnStatement(end) || end.expression && !isUndefinedExpression(end.expression) || !then.slice(0, -1).every(isEnqueue))
+        return;
+      const test = stmt.expression;
+      if (isSafeComputation(test) && !usesRandom())
+        conditions.set(test.getText(), scope(test.getText()));
+      else if (!(import_typescript3.default.isPrefixUnaryExpression(test) && test.operator === import_typescript3.default.SyntaxKind.ExclamationToken && import_typescript3.default.isCallExpression(test.operand) && import_typescript3.default.isPropertyAccessExpression(test.operand.expression) && test.operand.expression.expression.getText() === "guards" && bindingNameContains(param, "guards")))
+        return;
+      else {
+        manual = true;
+        conditions.set(test.getText(), test.getText());
+      }
+      flow.push(stmt);
+    } else if (isEnqueue(stmt)) flow.push(stmt);
+    else if (import_typescript3.default.isExpressionStatement(stmt)) {
+      const expr = stmt.expression;
+      if (import_typescript3.default.isBinaryExpression(expr) && expr.operatorToken.kind === import_typescript3.default.SyntaxKind.EqualsToken && import_typescript3.default.isElementAccessExpression(expr.left) && import_typescript3.default.isIdentifier(expr.left.expression) && arrays.has(expr.left.expression.text) && isSafeComputation(expr.left.argumentExpression) && isSafeComputation(expr.right)) {
+        locals.push(expr.getText() + ";");
+      } else if (import_typescript3.default.isCallExpression(expr) && import_typescript3.default.isIdentifier(expr.expression)) {
+        const logger = targetBinding(expr.expression);
+        const body = logger && isFunctionBinding(logger) && singleReturnExpression(logger);
+        if (!logger || !import_typescript3.default.isArrowFunction(logger) || !isConstInitializer(logger) || logger.modifiers?.length || !logger.parameters.every(
+          (p) => import_typescript3.default.isIdentifier(p.name) && !p.initializer
+        ) || flow.some(isEnqueue) || !body || !import_typescript3.default.isCallExpression(body) || body.expression.getText() !== "console.log" || !body.arguments.every(isSafeInlineExpression) || !expr.arguments.every((a) => isSafeComputation(a)))
+          return;
+        actions.push({
+          type: "xstate.expr",
+          params: { code: expr.getText(), lang: "ts" }
+        });
+      } else return;
+    } else return;
+  }
+  if (!locals.length || target && (!isSafeComputation(target) || usesRandom()) || !isSafeComputation(patch))
+    return;
+  const branches = statementBranches(
+    [...flow, last],
+    /* @__PURE__ */ new Map(),
+    enqueueParamName(fn),
+    void 0,
+    { mode: "projection", resolve: () => void 0, remainingSteps: 128 }
+  );
+  for (const b of branches) {
+    if (b.unknown) return;
+    b.conds = b.conds.map((c) => ({
+      ...c,
+      text: conditions.get(c.text) ?? scope(c.text)
+    }));
+    if (b.result === void 0) continue;
+    if (!isRecordValue(b.result) || target && typeof b.result.target !== "string")
+      return;
+    b.result.context = inlineCodeExpression(scope(patch.getText()));
+    b.actions.push(...actions);
+  }
+  return { branches, manual };
+}
+function parentActorBranches(fn) {
+  const args = fn.parameters[0]?.name;
+  const enqueue = fn.parameters[1]?.name;
+  if (!fn.body || !import_typescript3.default.isBlock(fn.body) || !args || !import_typescript3.default.isObjectBindingPattern(args) || !enqueue || !import_typescript3.default.isIdentifier(enqueue) || fn.parameters.some((p) => p.initializer) || fn.modifiers?.some((m) => m.kind === import_typescript3.default.SyntaxKind.AsyncKeyword) || args.elements.some(
+    (e) => e.initializer || e.propertyName || e.dotDotDotToken || !import_typescript3.default.isIdentifier(e.name)
+  ))
+    return;
+  const enqName = enqueue.text;
+  const names = new Set(
+    args.elements.map((e) => e.name.getText()).filter((n) => n === "context" || n === "event")
+  );
+  const declarations = [];
+  const flow = [];
+  const events = /* @__PURE__ */ new Set();
+  const copies = /* @__PURE__ */ new Set();
+  const patches = /* @__PURE__ */ new Map();
+  const tests = /* @__PURE__ */ new Map();
+  let budget = 512;
+  let actor = false;
+  let cleanup = false;
+  let manual = false;
+  let anonymousActors = false;
+  function scope(expr) {
+    if (!declarations.length && !anonymousActors) return expr;
+    const locals = anonymousActors ? ["let __mockSequence = 0;", ...declarations] : declarations;
+    return `(() => {
+${locals.join("\n")}
+return (${expr});
+})()`;
+  }
+  const method = (call) => {
+    const callee = call.expression;
+    if (call.questionDotToken || !import_typescript3.default.isPropertyAccessExpression(callee) || !import_typescript3.default.isIdentifier(callee.expression) || callee.expression.text !== enqueue.text || isShadowedWithinExpression(callee.expression, fn.body))
+      return;
+    return callee.name.text;
+  };
+  function subscription(call) {
+    actor = true;
+    const mapper = call.arguments[1];
+    function visit(n) {
+      if (--budget < 0) return;
+      if (import_typescript3.default.isObjectLiteralExpression(n)) {
+        const type = objectLiteralProperty(n, "type");
+        const value = type && unwrapExpression2(type);
+        if (value && import_typescript3.default.isStringLiteralLike(value)) {
+          events.add(value.text);
+          return;
+        }
+      }
+      import_typescript3.default.forEachChild(n, visit);
+    }
+    if (mapper) visit(mapper);
+  }
+  function effect(statement) {
+    if (!import_typescript3.default.isExpressionStatement(statement) || !import_typescript3.default.isCallExpression(statement.expression))
+      return false;
+    const call = statement.expression;
+    if (import_typescript3.default.isIdentifier(call.expression) && call.expression.text === enqName)
+      return true;
+    switch (method(call)) {
+      case "sendTo":
+      case "stop":
+        actor = true;
+        return true;
+      case "subscribeTo":
+        subscription(call);
+        return true;
+      default:
+        return false;
+    }
+  }
+  function childOnly(s) {
+    if (--budget < 0) return false;
+    if (import_typescript3.default.isBlock(s)) return s.statements.every(childOnly);
+    if (import_typescript3.default.isIfStatement(s))
+      return !s.elseStatement && import_typescript3.default.isContinueStatement(s.thenStatement) && isSafeInlineExpression(s.expression);
+    if (import_typescript3.default.isVariableStatement(s))
+      return s.declarationList.declarations.every(
+        (d) => d.initializer && isConstInitializer(d.initializer) && import_typescript3.default.isCallExpression(d.initializer) && method(d.initializer) === "spawn" && (actor = true)
+      );
+    return effect(s);
+  }
+  function data(root, lexicalRoot = root) {
+    const edits = [];
+    const start = root.getStart();
+    const replace = (node, text2) => {
+      edits.push({ from: node.getStart() - start, to: node.end - start, text: text2 });
+      return true;
+    };
+    function visit(n) {
+      if (--budget < 0) return false;
+      if (import_typescript3.default.isTypeNode(n)) return true;
+      if (import_typescript3.default.isCallExpression(n)) {
+        const op = method(n);
+        if (op === "spawn") {
+          actor = true;
+          const options = n.arguments[1];
+          if (n.arguments.length > 2 || !n.arguments[0] || !(import_typescript3.default.isStringLiteralLike(n.arguments[0]) || import_typescript3.default.isIdentifier(n.arguments[0])) || options && !import_typescript3.default.isObjectLiteralExpression(options))
+            return false;
+          const text2 = options ? data(options, lexicalRoot) : "{}";
+          const autoId = !options || !objectLiteralProperty(options, "id");
+          if (autoId) anonymousActors = true;
+          return !!text2 && replace(
+            n,
+            `({ ${autoId ? "id: __mockPrefix + __mockSequence++," : ""} ...(${text2}), '@statelyai.mockActor': true })`
+          );
+        }
+        if (op === "subscribeTo" && import_typescript3.default.isExpressionStatement(n.parent)) {
+          subscription(n);
+          return replace(n, "void 0");
+        }
+        const ref = n.expression;
+        if (import_typescript3.default.isIdentifier(ref) && !n.arguments.length) {
+          const helper = targetBinding(ref);
+          const returned2 = helper && isFunctionBinding(helper) && singleReturnExpression(helper);
+          if (!returned2 || !helper || !isConstInitializer(helper) || !import_typescript3.default.isArrowFunction(helper) || helper.parameters.length)
+            return false;
+          const value = data(returned2);
+          return !!value && replace(n, "(" + value + ")");
+        }
+        if (!import_typescript3.default.isPropertyAccessExpression(ref) || ![
+          "filter",
+          "map",
+          "includes",
+          "concat",
+          "trim",
+          "toString",
+          "substring",
+          "slice"
+        ].includes(ref.name.text))
+          return false;
+      }
+      if ((import_typescript3.default.isPrefixUnaryExpression(n) || import_typescript3.default.isPostfixUnaryExpression(n)) && (n.operator === import_typescript3.default.SyntaxKind.PlusPlusToken || n.operator === import_typescript3.default.SyntaxKind.MinusMinusToken)) return false;
+      if (import_typescript3.default.isIdentifier(n) && canReplaceIdentifier(n) && !isShadowedWithinExpression(n, lexicalRoot)) {
+        if (names.has(n.text) || n.text === "Math" || n.text === "undefined")
+          return true;
+        const value = targetBinding(n);
+        if (!value || !isConstInitializer(value) || !isStaticLiteral(value))
+          return false;
+        return replace(n, replacementText(n, value.getText()));
+      }
+      if (import_typescript3.default.isNewExpression(n) || import_typescript3.default.isAwaitExpression(n) || import_typescript3.default.isYieldExpression(n) || import_typescript3.default.isDeleteExpression(n) || import_typescript3.default.isTaggedTemplateExpression(n) || import_typescript3.default.isIterationStatement(n, false) || import_typescript3.default.isThrowStatement(n) || import_typescript3.default.isFunctionExpression(n) || import_typescript3.default.isFunctionDeclaration(n) || import_typescript3.default.isClassExpression(n) || import_typescript3.default.isBinaryExpression(n) && n.operatorToken.kind >= import_typescript3.default.SyntaxKind.FirstAssignment && n.operatorToken.kind <= import_typescript3.default.SyntaxKind.LastAssignment)
+        return false;
+      return !import_typescript3.default.forEachChild(n, (child) => !visit(child) || void 0);
+    }
+    if (!visit(root)) return;
+    let text = root.getText();
+    for (const e of edits.reverse())
+      text = text.slice(0, e.from) + e.text + text.slice(e.to);
+    return text;
+  }
+  function condition(test) {
+    let base = unwrapExpression2(test);
+    while (import_typescript3.default.isPropertyAccessExpression(base)) base = base.expression;
+    const snapshot = import_typescript3.default.isCallExpression(base) && import_typescript3.default.isPropertyAccessExpression(base.expression) && base.expression.name.text === "getSnapshot" && import_typescript3.default.isIdentifier(base.expression.expression) && names.has(base.expression.expression.text);
+    if (snapshot || import_typescript3.default.isPrefixUnaryExpression(test) && test.operator === import_typescript3.default.SyntaxKind.ExclamationToken && import_typescript3.default.isCallExpression(test.operand) && import_typescript3.default.isPropertyAccessExpression(test.operand.expression) && test.operand.expression.expression.getText() === "guards" && bindingNameContains(args, "guards")) {
+      manual = true;
+      tests.set(test.getText(), test.getText());
+      return true;
+    }
+    const text = data(test);
+    if (!text || anonymousActors) return false;
+    tests.set(test.getText(), "Boolean(" + scope(text) + ")");
+    return true;
+  }
+  function returned(expr) {
+    const n = unwrapExpression2(expr);
+    if (isUndefinedExpression(n)) return true;
+    if (import_typescript3.default.isConditionalExpression(n))
+      return condition(n.condition) && returned(n.whenTrue) && returned(n.whenFalse);
+    if (!import_typescript3.default.isObjectLiteralExpression(n) || !n.properties.every(
+      (p) => import_typescript3.default.isPropertyAssignment(p) && !import_typescript3.default.isComputedPropertyName(p.name) && ["target", "reenter", "context"].includes(propName(p.name) ?? "")
+    ))
+      return false;
+    const target = objectLiteralProperty(n, "target");
+    if (target && !import_typescript3.default.isStringLiteralLike(unwrapExpression2(target)))
+      return false;
+    const reenter = objectLiteralProperty(n, "reenter");
+    if (reenter && !isStaticLiteral(reenter)) return false;
+    const patch = objectLiteralProperty(n, "context");
+    if (patch) {
+      const text = data(patch);
+      if (!text) return false;
+      patches.set(n, scope(text));
+    }
+    return true;
+  }
+  function register(name) {
+    if (import_typescript3.default.isIdentifier(name)) {
+      if ([
+        "Math",
+        "JSON",
+        "Number",
+        "String",
+        "Boolean",
+        "__mockSequence",
+        "__mockPrefix"
+      ].includes(name.text))
+        return false;
+      names.add(name.text);
+      return true;
+    }
+    return name.elements.every(
+      (e) => import_typescript3.default.isBindingElement(e) && !e.initializer && (!e.propertyName || !import_typescript3.default.isComputedPropertyName(e.propertyName) || !!data(e.propertyName.expression)) && register(e.name)
+    );
+  }
+  for (const stmt of fn.body.statements) {
+    if (import_typescript3.default.isVariableStatement(stmt)) {
+      for (const d of stmt.declarationList.declarations) {
+        if (!d.initializer || !isConstInitializer(d.initializer)) return;
+        const init = data(d.initializer);
+        if (!init || !register(d.name)) return;
+        if (import_typescript3.default.isObjectBindingPattern(d.name) && d.name.elements.some((e) => e.dotDotDotToken))
+          cleanup = true;
+        if (import_typescript3.default.isIdentifier(d.name) && import_typescript3.default.isObjectLiteralExpression(d.initializer))
+          copies.add(d.name.text);
+        declarations.push(`const ${d.name.getText()} = ${init};`);
+      }
+    } else if (import_typescript3.default.isExpressionStatement(stmt) && import_typescript3.default.isDeleteExpression(stmt.expression)) {
+      const key = stmt.expression.expression;
+      if (!import_typescript3.default.isElementAccessExpression(key) || !import_typescript3.default.isIdentifier(key.expression) || !copies.has(key.expression.text) || !data(key.argumentExpression))
+        return;
+      declarations.push("delete " + key.getText() + ";");
+      cleanup = true;
+    } else if (import_typescript3.default.isForOfStatement(stmt)) {
+      if (stmt.awaitModifier || !import_typescript3.default.isVariableDeclarationList(stmt.initializer) || !childOnly(stmt.statement) || !(isSafeInlineExpression(stmt.expression) || import_typescript3.default.isCallExpression(stmt.expression) && stmt.expression.expression.getText() === "Object.values" && stmt.expression.arguments.every(isSafeInlineExpression)))
+        return;
+    } else if (import_typescript3.default.isIfStatement(stmt)) {
+      if (stmt.elseStatement || !condition(stmt.expression)) return;
+      const body = import_typescript3.default.isBlock(stmt.thenStatement) ? stmt.thenStatement.statements : [stmt.thenStatement];
+      for (const item of body) {
+        if (import_typescript3.default.isReturnStatement(item)) {
+          if (item.expression && !returned(item.expression)) return;
+        } else if (!effect(item)) return;
+      }
+      flow.push(stmt);
+    } else if (import_typescript3.default.isReturnStatement(stmt)) {
+      if (stmt.expression && !returned(stmt.expression)) return;
+      flow.push(stmt);
+    } else if (effect(stmt)) {
+      if (import_typescript3.default.isExpressionStatement(stmt) && import_typescript3.default.isCallExpression(stmt.expression) && method(stmt.expression) === "subscribeTo")
+        continue;
+      flow.push(stmt);
+    } else return;
+  }
+  if (!actor && !cleanup || budget < 0) return;
+  const branches = statementBranches(flow, /* @__PURE__ */ new Map(), enqueue.text, void 0, {
+    mode: "projection",
+    resolve: () => void 0,
+    remainingSteps: 256
+  });
+  for (const branch of branches) {
+    if (branch.unknown || isCodeExpression(branch.result)) return;
+    const patch = branch.origin && patches.get(branch.origin);
+    if (patch && isRecordValue(branch.result))
+      branch.result.context = inlineCodeExpression(patch);
+    if (branch.conds.some((c) => !tests.has(c.text))) return;
+    branch.conds = branch.conds.map((c) => ({
+      ...c,
+      text: tests.get(c.text)
+    }));
+  }
+  return { branches, manual, actor, anonymousActors, events: [...events] };
 }
 function normalizeFunctionTransition(fn, bindings, depth, eventlessValue = false) {
   const moduleBindings = collectBindings(fn.getSourceFile());
@@ -3596,38 +4369,111 @@ function normalizeFunctionTransition(fn, bindings, depth, eventlessValue = false
   }
   const preservedSource = resolvedExpressionText(fn, captures);
   const resolve = resolveRejection(fn);
-  const analysis = { mode: "projection", resolve };
   let partial = false;
   let preserveLocals = Boolean(
     requiresPreservedFunctionScope(fn, bindings) || fn.parameters.some((parameter2) => parameter2.initializer) || fn.body && import_typescript3.default.isBlock(fn.body) && hasUnsafeVariableInitializer(fn.body)
   );
   const preserveTypeChecks = Boolean(fn.body && hasTypeCheckStatement(fn.body));
-  const block = inlineTargetHelper(fn, moduleBindings);
-  let inlined;
-  if (block) {
-    const scope = new Map(projectionBindings);
-    for (const name of ["context", "event"]) {
-      if (bindingNameContains(fn.parameters[0].name, name)) scope.delete(name);
-    }
-    const projected = statementBranches(
+  let inlined = false;
+  let readOnly = false;
+  for (const name of ["context", "event"]) {
+    if (fn.parameters[0] && bindingNameContains(fn.parameters[0].name, name))
+      projectionBindings.delete(name);
+  }
+  const projectObject = (object, scope) => {
+    const block = inlineTargetHelper(fn, scope, object);
+    if (!block) return;
+    const projected = Array.isArray(block) ? block : statementBranches(
       block.statements,
       scope,
       enqueueParamName(fn),
       void 0,
-      { ...analysis, remainingSteps: 512 }
+      {
+        mode: "projection",
+        resolve: resolveRejection(fn),
+        remainingSteps: 512
+      }
     );
-    if (projected.length && projected.every(
+    if (!projected.length || !projected.every(
       ({ unknown, result }) => !unknown && isRecordValue(result) && typeof result.target === "string"
     ))
-      inlined = projected;
-  }
-  let branches = inlined ?? transitionTableBranches(fn, bindings, captures) ?? (import_typescript3.default.isArrowFunction(fn) && !import_typescript3.default.isBlock(fn.body) ? expressionBranches(fn.body, projectionBindings, depth + 1, resolve) : fn.body && import_typescript3.default.isBlock(fn.body) ? statementBranches(
+      return;
+    const target = objectLiteralProperty(object, "target");
+    const field = target && import_typescript3.default.isTemplateExpression(target) && target.templateSpans[0]?.expression;
+    if (field && import_typescript3.default.isPropertyAccessExpression(field) && !(import_typescript3.default.isIdentifier(field.expression) && field.expression.text === "event"))
+      readOnly = true;
+    else inlined = true;
+    return projected;
+  };
+  const resolveReturn = (node, scope) => {
+    const rejection = resolve(node, scope);
+    if (rejection || !import_typescript3.default.isCallExpression(node)) return rejection;
+    const enq = fn.parameters[1];
+    if (enq && import_typescript3.default.isIdentifier(enq.name) && import_typescript3.default.isIdentifier(node.expression) && node.expression.text === enq.name.text && !node.questionDotToken && !isShadowedWithinExpression(node.expression, fn.body)) {
+      const action = enqueueAction(node, enq.name.text, scope);
+      if (action) {
+        readOnly = true;
+        return [
+          { conds: [], actions: [action], result: void 0, origin: node }
+        ];
+      }
+    }
+    const complete = transitionHelperBranches(node, scope);
+    if (complete) {
+      readOnly = true;
+      if (complete.some((branch) => branch.conds.length)) inlined = true;
+    }
+    return complete;
+  };
+  resolveReturn.object = projectObject;
+  const analysis = {
+    mode: "projection",
+    resolve: resolveReturn
+  };
+  let branches = transitionTableBranches(fn, bindings, captures) ?? (import_typescript3.default.isArrowFunction(fn) && !import_typescript3.default.isBlock(fn.body) ? expressionBranches(
+    fn.body,
+    projectionBindings,
+    depth + 1,
+    resolveReturn
+  ) : fn.body && import_typescript3.default.isBlock(fn.body) ? statementBranches(
     fn.body.statements,
     projectionBindings,
     enqueueParamName(fn),
     void 0,
     analysis
   ) : []);
+  if (branches.some((b) => b.unknown) || preserveLocals && branches.every((b) => b.result === void 0 || isRecordValue(b.result) && b.result.target === void 0)) {
+    const scoped = scopedContextBranches(fn);
+    if (scoped) {
+      branches = scoped.branches;
+      readOnly = true;
+      inlined = !scoped.manual && branches.some((b) => b.conds.length > 0);
+    }
+  }
+  const enqueue = enqueueParamName(fn);
+  function usesSpawn(node) {
+    if (import_typescript3.default.isCallExpression(node) && import_typescript3.default.isPropertyAccessExpression(node.expression) && node.expression.name.text === "spawn" && import_typescript3.default.isIdentifier(node.expression.expression) && node.expression.expression.text === enqueue && !import_typescript3.default.isExpressionStatement(node.parent)) return true;
+    return !!import_typescript3.default.forEachChild(node, usesSpawn);
+  }
+  const spawns = !!(enqueue && fn.body && usesSpawn(fn.body));
+  let mockedEvents;
+  let allocateIds = false;
+  if (!inlined && !readOnly && fn.body && import_typescript3.default.isBlock(fn.body) && (spawns || branches.some((b) => b.unknown) || preserveLocals || fn.body.statements.some(
+    (s) => import_typescript3.default.isVariableStatement(s) && s.declarationList.declarations.some((d) => !import_typescript3.default.isIdentifier(d.name))
+  ))) {
+    const parent = parentActorBranches(fn);
+    if (parent) {
+      branches = parent.branches;
+      readOnly = true;
+      inlined = !parent.manual && branches.some((b) => b.conds.length > 0);
+      if (parent.actor) mockedEvents = parent.events;
+      allocateIds = parent.anonymousActors;
+    }
+  }
+  if (spawns && !mockedEvents) {
+    if (branches.every((b) => isRecordValue(b.result) && b.result.target === void 0)) return fallbackFunctionTransition(fn, preservedSource);
+    partial = true;
+  }
   if (branches.some((branch) => branch.unknown || isCodeExpression(branch.result))) {
     const statements = fn.body && import_typescript3.default.isBlock(fn.body) ? fn.body.statements : [];
     const last = statements.at(-1);
@@ -3694,7 +4540,14 @@ function normalizeFunctionTransition(fn, bindings, depth, eventlessValue = false
   }).filter(
     (transition) => Boolean(transition)
   );
-  if (inlined || transitions.some(
+  const objects = preserveLocals && transitions.length > 1 ? returnedTransitionObjects(preservedSource) : void 0;
+  if (objects && objects.length && transitions.every(
+    (t) => typeof t !== "string" && (t.target === void 0 || typeof t.target === "string")
+  ) && transitions.some(
+    (t) => typeof t !== "string" && typeof t.target === "string"
+  ) && objects.every((o) => !hasSpreadAssignment(o)) && (objects.length !== transitions.length || transitions.some((t) => typeof t !== "string" && t.target === void 0)))
+    readOnly = true;
+  if (inlined || readOnly || transitions.some(
     (transition) => typeof transition !== "string" && "reject" in transition
   )) {
     const projected = transitions.map((transition, index) => {
@@ -3710,6 +4563,9 @@ function normalizeFunctionTransition(fn, bindings, depth, eventlessValue = false
             index,
             count: transitions.length,
             baseline,
+            ...inlined ? { targetGuard: true } : {},
+            ...mockedEvents ? { mockedEvents } : {},
+            ...allocateIds ? { allocateIds: true } : {},
             readOnly: true
           }
         }
@@ -3727,8 +4583,8 @@ function normalizeFunctionTransition(fn, bindings, depth, eventlessValue = false
   const sites = computedReturnSites(fn, preservedSource, branches, transitions);
   if (sites || preserveContractSource || preserveLocals || preserveTypeChecks) {
     if (!sites && !preserveContractSource) {
-      const objects = returnedTransitionObjects(preservedSource);
-      if (objects.length !== transitions.length || transitions.length === 0 || objects.some(
+      const objects2 = returnedTransitionObjects(preservedSource);
+      if (objects2.length !== transitions.length || transitions.length === 0 || objects2.some(
         (object) => object.properties.some(import_typescript3.default.isSpreadAssignment)
       ) || transitions.some(
         (transition) => typeof transition === "string" || preserveLocals && !(typeof transition.target === "string" || Array.isArray(transition.target) && transition.target.every(
@@ -4418,6 +5274,15 @@ function expressionToValue(expression, bindings, context = {}, depth = 0) {
     return node.getText();
   }
   if (import_typescript3.default.isCallExpression(node)) {
+    if (context.initialContextField && import_typescript3.default.isPropertyAccessExpression(node.expression) && node.expression.name.text === "fill" && node.arguments.length === 1) {
+      const array = node.expression.expression;
+      const fill = node.arguments[0];
+      if (import_typescript3.default.isCallExpression(array) && import_typescript3.default.isIdentifier(array.expression) && array.expression.text === "Array" && array.arguments.length === 1 && !bindings.has("Array") && !context.imports?.has("Array") && !isShadowedWithinExpression(array.expression, node.getSourceFile()) && import_typescript3.default.isNumericLiteral(array.arguments[0]) && isStaticLiteral(fill)) {
+        const length = Number(array.arguments[0].text);
+        if (Number.isSafeInteger(length) && length >= 0 && length <= 256)
+          return Array(length).fill(expressionToValue(fill, bindings, {}, depth + 1));
+      }
+    }
     if (context.metaValue) {
       return inlineCodeExpression(node.getText());
     }
@@ -5519,6 +6384,7 @@ function sourceScopeForConfig(file, config, machineCall) {
 }
 function extractXStateMachineConfigEntries(source, options = {}) {
   const file = sourceFile(source);
+  if (options.resolveTargetImport) bindTargetImports(file, options.resolveTargetImport);
   const bindings = collectBindings(file);
   const imports = collectSourceImports(file);
   const typeBindings = collectSchemaTypeBindings(file);
