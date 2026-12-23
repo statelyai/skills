@@ -626,6 +626,33 @@ function isSerializedComment(value) {
   return typeof value === "object" && value !== null && SERIALIZED_COMMENT in value && value[SERIALIZED_COMMENT] === true && "text" in value && typeof value.text === "string";
 }
 var SERIALIZED_SOURCE_ID = /* @__PURE__ */ Symbol.for("stately.sourceId");
+function serializeStringLiteral(value) {
+  let result = "";
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    if (code >= 55296 && code <= 56319 && index + 1 < value.length && value.charCodeAt(index + 1) >= 56320 && value.charCodeAt(index + 1) <= 57343) {
+      result += value.slice(index, index + 2);
+      index += 1;
+      continue;
+    }
+    if (code === 92) {
+      result += "\\\\";
+    } else if (code === 39) {
+      result += "\\'";
+    } else if (code === 10) {
+      result += "\\n";
+    } else if (code === 13) {
+      result += "\\r";
+    } else if (code === 9) {
+      result += "\\t";
+    } else if (code < 32 || code >= 127 && code <= 159 || code === 8232 || code === 8233 || code >= 55296 && code <= 57343) {
+      result += `\\u${code.toString(16).padStart(4, "0")}`;
+    } else {
+      result += value.charAt(index);
+    }
+  }
+  return `'${result}'`;
+}
 function serializeJS(value, indent = 0, step = 2) {
   return serializeJSValue(value, indent, step, true);
 }
@@ -642,7 +669,7 @@ function serializeJSValue(value, indent, step, expressionsAsCode) {
   if (value === void 0) return "undefined";
   if (value === null) return "null";
   if (typeof value === "string") {
-    return `'${escapeString(value)}'`;
+    return serializeStringLiteral(value);
   }
   if (typeof value === "bigint") {
     return `${value}n`;
@@ -667,9 +694,6 @@ function markSourceValue(value, code, slice = { from: 0, to: code.length }) {
   if (!value) return code;
   const id = value[SERIALIZED_SOURCE_ID];
   return id === void 0 ? code : `${code.slice(0, slice.from)}/*__stately_source_${id}_start__*/${code.slice(slice.from, slice.to)}/*__stately_source_${id}_end__*/${code.slice(slice.to)}`;
-}
-function escapeString(s) {
-  return s.replace(/\\/g, "\\\\").replace(/'/g, "\\'").replace(/\n/g, "\\n").replace(/\r/g, "\\r").replace(/\t/g, "\\t");
 }
 function serializeArray(arr, indent, step, expressionsAsCode) {
   if (arr.length === 0) return markSourceValue(arr, "[]");
@@ -758,7 +782,7 @@ function serializeObject(obj, indent, step, expressionsAsCode) {
     }
     const k = serializeObjectLiteralKey(
       key,
-      (name) => VALID_IDENT.test(name) ? name : `'${escapeString(name)}'`
+      (name) => VALID_IDENT.test(name) ? name : serializeStringLiteral(name)
     );
     const serialized = serializeNestedJS(
       val,
