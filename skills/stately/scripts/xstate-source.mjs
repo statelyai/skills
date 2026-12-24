@@ -5716,7 +5716,7 @@ function collectSchemaTypeBindings(file) {
   }
   return bindings;
 }
-function collectSourceImports(file) {
+function collectSourceImports(file, options = {}) {
   const imports = /* @__PURE__ */ new Map();
   for (const statement of file.statements) {
     if (!import_typescript3.default.isImportDeclaration(statement)) continue;
@@ -5726,7 +5726,24 @@ function collectSourceImports(file) {
     const sharedImportFields = {
       ...importAttributes ? { importAttributes } : {}
     };
-    const clauseTypeOnly = statement.importClause?.isTypeOnly ?? false;
+    const addSideEffectImport = () => {
+      if (!options.includeSideEffects) return;
+      const key = JSON.stringify([
+        moduleSpecifier.text,
+        importAttributes ?? ""
+      ]);
+      imports.set(`side-effect:${key}`, {
+        package: moduleSpecifier.text,
+        import: "",
+        importKind: "side-effect",
+        ...sharedImportFields
+      });
+    };
+    if (!statement.importClause) {
+      addSideEffectImport();
+      continue;
+    }
+    const clauseTypeOnly = statement.importClause.isTypeOnly;
     const defaultImport = statement.importClause?.name;
     if (defaultImport) {
       imports.set(defaultImport.text, {
@@ -5751,6 +5768,10 @@ function collectSourceImports(file) {
       continue;
     }
     if (!namedBindings || !import_typescript3.default.isNamedImports(namedBindings)) continue;
+    if (!namedBindings.elements.length) {
+      if (!defaultImport && !clauseTypeOnly) addSideEffectImport();
+      continue;
+    }
     for (const element of namedBindings.elements) {
       const imported = element.propertyName?.text ?? element.name.text;
       imports.set(element.name.text, {
@@ -6388,7 +6409,7 @@ function sourceScopeForConfig(file, config, machineCall) {
   let referencesMachine = false;
   const bindings = collectBindings(file);
   const types = collectSchemaTypeBindings(file);
-  const imports = collectSourceImports(file);
+  const imports = collectSourceImports(file, { includeSideEffects: true });
   const importOrder = new Map(
     [...imports.keys()].map((name, index) => [name, index])
   );
@@ -6420,7 +6441,11 @@ function sourceScopeForConfig(file, config, machineCall) {
     }
   }
   const needed = /* @__PURE__ */ new Set();
-  const neededImports = /* @__PURE__ */ new Map();
+  const neededImports = new Map(
+    [...imports].filter(
+      ([, imported]) => imported.importKind === "side-effect"
+    )
+  );
   const visit = (root) => {
     const walk = (node) => {
       if (import_typescript3.default.isIdentifier(node) && canReplaceIdentifier(node) && !isShadowedWithinExpression(node, root)) {
@@ -6489,6 +6514,13 @@ function sourceScopeForConfig(file, config, machineCall) {
     }
     return true;
   });
+  const orderedImportEntries = [...neededImports.entries()].sort(
+    ([left], [right]) => (importOrder.get(left) ?? 0) - (importOrder.get(right) ?? 0)
+  );
+  const runtimeXstateImportOrders = [...imports.entries()].filter(
+    ([, imported]) => ["xstate", "xstate-v5", "xstate-v6"].includes(imported.package) && !imported.typeOnly
+  ).map(([key]) => importOrder.get(key) ?? 0);
+  const xstateSourceOrder = runtimeXstateImportOrders.length ? Math.min(...runtimeXstateImportOrders) : void 0;
   return {
     previewBindings,
     declarations: [...declarations].flatMap(
@@ -6498,9 +6530,11 @@ function sourceScopeForConfig(file, config, machineCall) {
         ({ kind }) => kind === import_typescript3.default.SyntaxKind.DeclareKeyword
       ) ? "declare " : ""}${declaration.parent.flags & import_typescript3.default.NodeFlags.Const ? "const" : declaration.parent.flags & import_typescript3.default.NodeFlags.Let ? "let" : "var"} ${declaration.getText()};` : declaration.getText().replace(/^export\s+(default\s+)?/, "")
     ),
-    imports: [...neededImports.entries()].sort(
-      ([left], [right]) => (importOrder.get(left) ?? 0) - (importOrder.get(right) ?? 0)
-    ).map(([, imported]) => imported),
+    imports: orderedImportEntries.map(([key, imported]) => ({
+      ...imported,
+      sourceOrder: importOrder.get(key) ?? 0
+    })),
+    ...xstateSourceOrder === void 0 ? {} : { xstateSourceOrder },
     ...referencesMachine && selectedDeclaration && import_typescript3.default.isIdentifier(selectedDeclaration.name) ? { machineBinding: selectedDeclaration.name.text } : {}
   };
 }
