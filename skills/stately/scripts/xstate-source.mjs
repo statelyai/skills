@@ -5243,10 +5243,17 @@ function expressionToValue(expression, bindings, context = {}, depth = 0) {
     if (import_typescript3.default.isIdentifier(node)) {
       const binding = bindings.get(node.text);
       if (binding && !import_typescript3.default.isFunctionDeclaration(binding)) {
-        return inlineCodeExpression(unwrapExpression2(binding).getText());
+        const code = unwrapExpression2(binding).getText();
+        return inlineCodeExpression(
+          code,
+          codeImportsForExpression(code, context.imports)
+        );
       }
     }
-    return inlineCodeExpression(node.getText());
+    return inlineCodeExpression(
+      node.getText(),
+      codeImportsForExpression(node.getText(), context.imports)
+    );
   }
   if (context.routeValue && !import_typescript3.default.isObjectLiteralExpression(node)) {
     if (import_typescript3.default.isIdentifier(node)) {
