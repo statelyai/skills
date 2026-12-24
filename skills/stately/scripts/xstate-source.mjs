@@ -831,20 +831,32 @@ function isBigIntSchema(schema) {
 var NOT_MESSAGE = "Value must not match the excluded schema";
 var NOT_PARAMS = { jsonSchemaKeyword: "not" };
 
+// packages/graph-tools/src/patternPropertiesSchema.ts
+var PATTERN_PROPERTIES_PARAMS = {
+  jsonSchemaKeyword: "patternProperties"
+};
+
 // packages/graph-tools/src/uniqueItemsSchema.ts
 var UNIQUE_ITEMS_MESSAGE = "Array items must be unique";
 var UNIQUE_ITEMS_PARAMS = { jsonSchemaKeyword: "uniqueItems" };
 
 // packages/graph-tools/src/jsonSchemaToZod.ts
+function jsonSchemaToZod(schema) {
+  return jsonSchemaToZodWithPurpose(schema, "runtime");
+}
 function jsonSchemaToZodExclusion(schema) {
   return jsonSchemaToZodWithPurpose(schema, "validation");
 }
-function jsonSchemaToZodWithPurpose(schema, purpose) {
+function jsonSchemaToZodWithPurpose(schema, purpose, includePatternProperties = true) {
   if (schema === false) return "z.never()";
   if (schema === true || schema === void 0 || schema === null) {
     return "z.unknown()";
   }
-  let result = schemaToZodWithoutDefault(schema, purpose);
+  let result = schemaToZodWithoutDefault(
+    schema,
+    purpose,
+    includePatternProperties
+  );
   result = applyRequiredConstraint(result, schema, purpose);
   result = applyUniqueItemsConstraint(result, schema);
   result = applyNotConstraint(result, schema);
@@ -853,7 +865,14 @@ function jsonSchemaToZodWithPurpose(schema, purpose) {
   }
   return result;
 }
-function schemaToZodWithoutDefault(schema, purpose) {
+function schemaToZodWithoutDefault(schema, purpose, includePatternProperties = true) {
+  if (includePatternProperties && Object.keys(schema.patternProperties ?? {}).length > 0) {
+    return patternPropertiesPipelineToZod(
+      schema,
+      purpose,
+      schemaToZodWithoutDefault(schema, purpose, false)
+    );
+  }
   if (isBigIntSchema(schema)) return "z.bigint()";
   if (schema.enum) {
     return enumToZod(schema.enum, purpose);
@@ -861,20 +880,28 @@ function schemaToZodWithoutDefault(schema, purpose) {
   if (schema.const !== void 0) {
     return constToZod(schema.const);
   }
-  if (schema.oneOf) {
-    return xorToZod(schema.oneOf, purpose);
-  }
-  if (schema.anyOf) {
-    return unionToZod(schema.anyOf, purpose);
-  }
+  const compositions = [];
+  if (schema.oneOf) compositions.push(xorToZod(schema.oneOf, purpose));
+  if (schema.anyOf) compositions.push(unionToZod(schema.anyOf, purpose));
   if (schema.allOf) {
     const schemas = schema.allOf.map(
       (definition) => definitionToZod(definition, purpose)
     );
-    if (schemas.length === 0) return "z.unknown()";
-    return schemas.slice(1).reduce(
-      (result, next) => `z.intersection(${result}, ${next})`,
-      schemas[0]
+    compositions.push(
+      schemas.length === 0 ? "z.unknown()" : schemas.slice(1).reduce(
+        (result, next) => `z.intersection(${result}, ${next})`,
+        schemas[0]
+      )
+    );
+  }
+  if (compositions.length > 0) {
+    return patternedCompositionToZod(
+      schema,
+      compositions.slice(1).reduce(
+        (result, next) => `z.intersection(${result}, ${next})`,
+        compositions[0]
+      ),
+      purpose
     );
   }
   if (Array.isArray(schema.type)) {
@@ -884,7 +911,8 @@ function schemaToZodWithoutDefault(schema, purpose) {
     delete schemaWithoutDefault.not;
     return unionToZod(
       schema.type.map((type) => ({ ...schemaWithoutDefault, type })),
-      purpose
+      purpose,
+      false
     );
   }
   if (schema.type === "array") {
@@ -909,8 +937,12 @@ function schemaToZodWithoutDefault(schema, purpose) {
     result = `z.array(${definitionToZod(items, purpose)})`;
     return applyArrayConstraints(result, schema);
   }
-  if (schema.type === "object" || schema.properties) {
+  if (schema.type === "object") {
     return objectToZod(schema, purpose);
+  }
+  if (schema.type === void 0 && schema.properties) {
+    const objectSchema = objectToZod(schema, purpose);
+    return Object.keys(schema.patternProperties ?? {}).length > 0 ? objectOrNonObjectToZod(objectSchema) : objectSchema;
   }
   if (schema.type) {
     return primitiveToZod(schema, schema.type, purpose);
@@ -929,6 +961,9 @@ function objectToZod(schema, purpose) {
       return [key, raw(`${value}${optional}`)];
     })
   );
+  if (Object.keys(schema.patternProperties ?? {}).length > 0) {
+    return schema.additionalProperties === void 0 && schema["x-zod-unknownKeys"] === "strip" ? `z.object(${serializeJS(shape)})` : `z.looseObject(${serializeJS(shape)})`;
+  }
   let result = `z.object(${serializeJS(shape)})`;
   if (schema.additionalProperties === false) {
     result += ".strict()";
@@ -938,6 +973,352 @@ function objectToZod(schema, purpose) {
     result += `.catchall(${definitionToZod(schema.additionalProperties, purpose)})`;
   }
   return result;
+}
+function nonObjectToZod() {
+  return `z.custom((value) =>
+  value === null || typeof value !== 'object' || Array.isArray(value)
+)`;
+}
+function objectOrNonObjectToZod(objectSchema, nonObjectSchema = nonObjectToZod()) {
+  return `z.union(${serializeJS([raw(objectSchema), raw(nonObjectSchema)])})`;
+}
+function typeOnlyToZod(type) {
+  if (Array.isArray(type)) {
+    const schemas = type.map((item) => raw(typeOnlyToZod(item)));
+    if (schemas.length === 0) return "z.never()";
+    if (schemas.length === 1) return schemas[0].code;
+    return `z.union(${serializeJS(schemas)})`;
+  }
+  switch (type) {
+    case "array":
+      return "z.array(z.unknown())";
+    case "boolean":
+      return "z.boolean()";
+    case "integer":
+      return "z.number().int()";
+    case "null":
+      return "z.null()";
+    case "number":
+      return "z.number()";
+    case "object":
+      return "z.looseObject({})";
+    case "string":
+      return "z.string()";
+    default:
+      return "z.unknown()";
+  }
+}
+function patternedCompositionToZod(schema, composition, purpose) {
+  if (Object.keys(schema.patternProperties ?? {}).length === 0) {
+    return composition;
+  }
+  const typeSchemaDeclaration = schema.type === void 0 ? "" : `  const typeSchema = ${typeOnlyToZod(schema.type)};
+`;
+  const typeValidation = schema.type === void 0 ? "" : `    const typeValidation = typeSchema.safeParse(value);
+    if (!typeValidation.success) {
+      for (const issue of typeValidation.error.issues) {
+        ctx.addIssue({ ...issue });
+      }
+    }
+`;
+  return `z.transform((() => {
+${typeSchemaDeclaration}  const objectSchema = ${objectToZod(schema, purpose)};
+  const compositionSchema = ${composition};
+  return (value, ctx) => {
+${typeValidation}    const isObject =
+      value !== null && typeof value === 'object' && !Array.isArray(value);
+    const objectValidation = isObject
+      ? objectSchema.safeParse(value)
+      : null;
+    if (objectValidation && !objectValidation.success) {
+      for (const issue of objectValidation.error.issues) {
+        ctx.addIssue({ ...issue });
+      }
+    }
+    const compositionValidation = compositionSchema.safeParse(value);
+    if (!compositionValidation.success) {
+      for (const issue of compositionValidation.error.issues) {
+        ctx.addIssue({ ...issue });
+      }
+    }
+    if (
+      (objectValidation && !objectValidation.success) ||
+      !compositionValidation.success
+    ) {
+      return value;
+    }
+    const objectOutput =
+      objectValidation && objectValidation.success
+        ? objectValidation.data
+        : value;
+    const transformedComposition = compositionSchema.safeParse(objectOutput);
+    return transformedComposition.success
+      ? transformedComposition.data
+      : objectOutput;
+  };
+})())`;
+}
+function hasSameInstanceObjectApplicators(definition) {
+  if (typeof definition !== "object" || definition === null) return false;
+  if (definition.type === void 0 && (definition.properties !== void 0 || definition.patternProperties !== void 0 || definition.additionalProperties !== void 0 || definition.required !== void 0)) {
+    return true;
+  }
+  for (const key of ["not", "if", "then", "else"]) {
+    const value = definition[key];
+    if (typeof value === "object" && value !== null && hasSameInstanceObjectApplicators(value)) {
+      return true;
+    }
+  }
+  for (const key of ["allOf", "anyOf", "oneOf"]) {
+    const value = definition[key];
+    if (Array.isArray(value) && value.some((item) => hasSameInstanceObjectApplicators(item))) {
+      return true;
+    }
+  }
+  return false;
+}
+function withoutObjectApplicators(definition) {
+  if (typeof definition !== "object" || definition === null) return definition;
+  const result = { ...definition };
+  delete result.properties;
+  delete result.patternProperties;
+  delete result.additionalProperties;
+  delete result.required;
+  for (const key of ["not", "if", "then", "else"]) {
+    const value = result[key];
+    if (typeof value === "object" && value !== null) {
+      result[key] = withoutObjectApplicators(value);
+    }
+  }
+  for (const key of ["allOf", "anyOf", "oneOf"]) {
+    const value = result[key];
+    if (Array.isArray(value)) {
+      result[key] = value.map(
+        (item) => withoutObjectApplicators(item)
+      );
+    }
+  }
+  return result;
+}
+function applicatorDefinitionToZod(definition, purpose) {
+  const result = definitionToZod(definition, purpose);
+  if (typeof definition === "object" && definition !== null && definition.type === void 0 && hasSameInstanceObjectApplicators(definition)) {
+    const nonObjectDefinition = withoutObjectApplicators(definition);
+    return objectOrNonObjectToZod(
+      result,
+      `${nonObjectToZod()}.pipe(${definitionToZod(nonObjectDefinition, purpose)})`
+    );
+  }
+  return result;
+}
+function patternPropertiesPipelineToZod(schema, purpose, innerSchema) {
+  const declaredKeys = serializeJS(Object.keys(schema.properties ?? {}), 2);
+  const patterns = serializeJS(
+    Object.entries(schema.patternProperties ?? {}).map(
+      ([pattern, definition]) => ({
+        pattern,
+        schema: raw(applicatorDefinitionToZod(definition, purpose))
+      })
+    ),
+    2
+  );
+  const hasAdditionalSchema = typeof schema.additionalProperties === "object" && schema.additionalProperties !== null;
+  const additionalSchemaDeclaration = hasAdditionalSchema ? `  const additionalPropertySchema = ${applicatorDefinitionToZod(
+    schema.additionalProperties,
+    purpose
+  )};
+` : "";
+  const additionalValidation = schema.additionalProperties === false ? "unrecognizedKeys.push(key);" : hasAdditionalSchema ? `const validation = additionalPropertySchema.safeParse(propertyValue);
+        if (!validation.success) {
+          for (const issue of validation.error.issues) {
+            ctx.addIssue({
+              ...issue,
+              path: [key, ...(issue.path ?? [])],
+            });
+          }
+        } else {
+          transformedProperties.push({
+            input: propertyValue,
+            key,
+            value: Object.getOwnPropertyDescriptor(validation, 'data')?.value,
+          });
+        }` : "";
+  const unrecognizedKeysDeclaration = schema.additionalProperties === false ? "    const unrecognizedKeys = [];\n" : "";
+  const unrecognizedKeysValidation = schema.additionalProperties === false ? `    if (unrecognizedKeys.length > 0) {
+      ctx.addIssue({
+        code: 'unrecognized_keys',
+        keys: unrecognizedKeys,
+        message:
+          (unrecognizedKeys.length === 1
+            ? 'Unrecognized key: '
+            : 'Unrecognized keys: ') +
+          unrecognizedKeys.map((key) => JSON.stringify(key)).join(', '),
+      });
+    }
+` : "";
+  const metadata = serializeJS(
+    {
+      ...PATTERN_PROPERTIES_PARAMS,
+      schema: raw(serializeJSONValue(schema))
+    },
+    2
+  );
+  return `z.transform((() => {
+  const innerSchema = ${innerSchema};
+  const declaredKeys = new Set(${declaredKeys});
+  const compiledPatterns = ${patterns}.map(({ pattern, schema: propertySchema }) => {
+    try {
+      return { regex: new RegExp(pattern), schema: propertySchema };
+    } catch {
+      return { regex: null, schema: propertySchema };
+    }
+  });
+${additionalSchemaDeclaration}  // @ts-expect-error dynamically typed JSON values
+  const mergePropertyValue = (baseValue, inputValue, outputValue) => {
+    if (
+      baseValue === null ||
+      typeof baseValue !== 'object' ||
+      Array.isArray(baseValue) ||
+      outputValue === null ||
+      typeof outputValue !== 'object' ||
+      Array.isArray(outputValue)
+    ) {
+      return outputValue;
+    }
+    const merged = {};
+    const inputIsObject =
+      inputValue !== null &&
+      typeof inputValue === 'object' &&
+      !Array.isArray(inputValue);
+    const keys = Object.keys(baseValue);
+    for (const outputKey of Object.keys(outputValue)) {
+      if (!(outputKey in baseValue)) keys.push(outputKey);
+    }
+    for (const key of keys) {
+      const inputHasKey = inputIsObject && key in inputValue;
+      if (inputHasKey && !(key in outputValue)) continue;
+      const childValue =
+        key in outputValue
+          ? mergePropertyValue(
+              key in baseValue ? baseValue[key] : undefined,
+              inputHasKey ? inputValue[key] : undefined,
+              outputValue[key],
+            )
+          : baseValue[key];
+      Object.defineProperty(merged, key, {
+        value: childValue,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    }
+    return merged;
+  };
+  return (value, ctx) => {
+    const innerValidation = innerSchema.safeParse(value);
+    if (!innerValidation.success) {
+      for (const issue of innerValidation.error.issues) {
+        ctx.addIssue({ ...issue });
+      }
+    }
+    if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+      return innerValidation.success ? innerValidation.data : value;
+    }
+    const transformedProperties = [];
+${unrecognizedKeysDeclaration}    for (const [key, propertyValue] of Object.entries(value)) {
+      let matchesPattern = false;
+      for (const { regex, schema: propertySchema } of compiledPatterns) {
+        if (!regex?.test(key)) continue;
+        matchesPattern = true;
+        const validation = propertySchema.safeParse(propertyValue);
+        if (!validation.success) {
+          for (const issue of validation.error.issues) {
+            ctx.addIssue({
+              ...issue,
+              path: [key, ...(issue.path ?? [])],
+            });
+          }
+        } else {
+          transformedProperties.push({
+            input: propertyValue,
+            key,
+            value: Object.getOwnPropertyDescriptor(validation, 'data')?.value,
+          });
+        }
+      }
+      if (!declaredKeys.has(key) && !matchesPattern) {
+        ${additionalValidation}
+      }
+    }
+${unrecognizedKeysValidation}    if (!innerValidation.success) {
+      return value;
+    }
+    const output = innerValidation.data;
+    if (
+      output === null ||
+      typeof output !== 'object' ||
+      Array.isArray(output)
+    ) {
+      return output;
+    }
+    let transformed = output;
+    for (const property of transformedProperties) {
+      if (
+        !(property.key in transformed) ||
+        Object.is(property.value, property.input)
+      ) {
+        continue;
+      }
+      if (transformed === output) transformed = { ...output };
+      const existingValue = Object.getOwnPropertyDescriptor(
+        transformed,
+        property.key,
+      )?.value;
+      const nextValue = mergePropertyValue(
+        existingValue,
+        property.input,
+        property.value,
+      );
+      Object.defineProperty(transformed, property.key, {
+        value: nextValue,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    }
+    for (const key of Object.keys(transformed)) {
+      if (key in value) continue;
+      const generatedInput = Object.getOwnPropertyDescriptor(
+        transformed,
+        key,
+      )?.value;
+      for (const { regex, schema: propertySchema } of compiledPatterns) {
+        if (!regex?.test(key)) continue;
+        const validation = propertySchema.safeParse(generatedInput);
+        if (!validation.success) continue;
+        const generatedValue = Object.getOwnPropertyDescriptor(
+          transformed,
+          key,
+        )?.value;
+        const nextValue = mergePropertyValue(
+          generatedValue,
+          generatedInput,
+          Object.getOwnPropertyDescriptor(validation, 'data')?.value,
+        );
+        if (!Object.is(nextValue, generatedValue)) {
+          if (transformed === output) transformed = { ...output };
+          Object.defineProperty(transformed, key, {
+            value: nextValue,
+            enumerable: true,
+            writable: true,
+            configurable: true,
+          });
+        }
+      }
+    }
+    return transformed;
+  };
+})()).meta(${metadata})`;
 }
 function primitiveToZod(schema, type, purpose) {
   let result;
@@ -1108,9 +1489,9 @@ function enumToZod(values, purpose) {
     purpose
   );
 }
-function unionToZod(definitions, purpose) {
+function unionToZod(definitions, purpose, includePatternProperties = true) {
   const schemas = definitions.map(
-    (definition) => definitionToZod(definition, purpose)
+    (definition) => definitionToZod(definition, purpose, includePatternProperties)
   );
   if (schemas.length === 0) return "z.never()";
   if (schemas.length === 1) return schemas[0];
@@ -1124,10 +1505,14 @@ function xorToZod(definitions, purpose) {
   if (schemas.length === 1) return schemas[0];
   return `z.xor(${serializeJS(schemas.map((schema) => raw(schema)))})`;
 }
-function definitionToZod(definition, purpose) {
+function definitionToZod(definition, purpose, includePatternProperties = true) {
   if (definition === false) return "z.never()";
   if (definition === true || definition === void 0) return "z.unknown()";
-  return jsonSchemaToZodWithPurpose(definition, purpose);
+  return jsonSchemaToZodWithPurpose(
+    definition,
+    purpose,
+    includePatternProperties
+  );
 }
 function definitionHasDefault(definition) {
   return typeof definition === "object" && definition !== null && definition.default !== void 0;
@@ -1818,6 +2203,60 @@ function canonicalizeSchemaExpressionText(text) {
   if (!declaration?.initializer) return null;
   return canonicalizeSchemaExpressionNode(declaration.initializer);
 }
+function zodImportReceiver(receiver, imports) {
+  const imported = imports?.get(receiver.text);
+  if (!imported || !["zod", "zod/v4"].includes(imported.package) || !["z", "*"].includes(imported.import)) {
+    return false;
+  }
+  for (let scope = receiver.parent; scope; scope = scope.parent) {
+    if (scopeBindsName(scope, receiver.text)) return false;
+  }
+  return true;
+}
+function schemaChainRootIdentifier(node) {
+  let current = unwrapExpression2(node);
+  while (import_typescript3.default.isCallExpression(current) && import_typescript3.default.isPropertyAccessExpression(current.expression)) {
+    current = unwrapExpression2(current.expression.expression);
+  }
+  return import_typescript3.default.isIdentifier(current) ? current : null;
+}
+function patternPropertiesMetadata(node) {
+  let result = null;
+  const visit = (current) => {
+    if (result) return;
+    if (import_typescript3.default.isCallExpression(current) && import_typescript3.default.isPropertyAccessExpression(current.expression) && current.expression.name.text === "meta" && current.arguments.length === 1) {
+      const metadata = unwrapExpression2(current.arguments[0]);
+      if (objectLiteralStringProperty(metadata, "jsonSchemaKeyword") === PATTERN_PROPERTIES_PARAMS.jsonSchemaKeyword) {
+        const schemaExpression = objectLiteralProperty(metadata, "schema");
+        const schemaValue = schemaExpression ? jsonLiteralExpressionToValue(schemaExpression) : void 0;
+        const receiver = schemaChainRootIdentifier(
+          current.expression.expression
+        );
+        if (receiver && typeof schemaValue === "object" && schemaValue !== null && !Array.isArray(schemaValue) && typeof schemaValue.patternProperties === "object" && schemaValue.patternProperties !== null) {
+          result = { schema: schemaValue, receiver };
+          return;
+        }
+      }
+    }
+    import_typescript3.default.forEachChild(current, visit);
+  };
+  visit(node);
+  return result;
+}
+function generatedPatternPropertiesSchema(node, imports, requireObject) {
+  const metadata = patternPropertiesMetadata(node);
+  if (!metadata || !zodImportReceiver(metadata.receiver, imports)) return null;
+  const generatedExpression = canonicalizeSchemaExpressionText(
+    jsonSchemaToZod(metadata.schema)
+  );
+  if (!generatedExpression || canonicalizeSchemaExpressionNode(node) !== generatedExpression) {
+    return null;
+  }
+  if (requireObject && metadata.schema.type !== "object" && metadata.schema.properties === void 0) {
+    return null;
+  }
+  return metadata.schema;
+}
 function notRefinementSchemaExpression(refinement) {
   const arrow = unwrapExpression2(refinement);
   if (!import_typescript3.default.isArrowFunction(arrow) || arrow.parameters.length !== 1) return null;
@@ -1941,6 +2380,12 @@ function schemaExpressionToValue(node, bindings, imports, requireObject = false,
       return generatedSchemaHint;
     }
   }
+  const generatedPatternSchema = generatedPatternPropertiesSchema(
+    value,
+    imports,
+    requireObject
+  );
+  if (generatedPatternSchema !== null) return generatedPatternSchema;
   if (!import_typescript3.default.isCallExpression(value) || !import_typescript3.default.isPropertyAccessExpression(value.expression))
     return null;
   const { expression: receiver, name } = value.expression;
@@ -2022,12 +2467,7 @@ function schemaExpressionToValue(node, bindings, imports, requireObject = false,
     return null;
   }
   if (!import_typescript3.default.isIdentifier(receiver)) return null;
-  const imported = imports?.get(receiver.text);
-  if (!imported || !["zod", "zod/v4"].includes(imported.package) || !["z", "*"].includes(imported.import))
-    return null;
-  for (let scope = receiver.parent; scope; scope = scope.parent) {
-    if (scopeBindsName(scope, receiver.text)) return null;
-  }
+  if (!zodImportReceiver(receiver, imports)) return null;
   if (value.arguments.length === 0 && name.text === "never") {
     return requireObject ? null : false;
   }
