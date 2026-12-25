@@ -59,27 +59,27 @@ An editor begins closed, accepts `editor.opened`, and returns to `closed`
 on `editor.closed`. Use the actor snapshot to check the current mode.
 
 ```ts
-import assert from 'node:assert/strict';
-import { createActor, setup } from 'xstate';
+import assert from "node:assert/strict";
+import { createActor, setup } from "xstate";
 
 const editor = setup({
-	types: {
-		events: {} as { type: 'editor.opened' } | { type: 'editor.closed' },
-	},
+  types: {
+    events: {} as { type: "editor.opened" } | { type: "editor.closed" },
+  },
 }).createMachine({
-	initial: 'closed',
-	states: {
-		closed: { on: { 'editor.opened': { target: 'open' } } },
-		open: { on: { 'editor.closed': { target: 'closed' } } },
-	},
+  initial: "closed",
+  states: {
+    closed: { on: { "editor.opened": { target: "open" } } },
+    open: { on: { "editor.closed": { target: "closed" } } },
+  },
 });
 
 const actor = createActor(editor).start();
-assert.equal(actor.getSnapshot().can({ type: 'editor.closed' }), false);
-actor.send({ type: 'editor.opened' });
-assert.equal(actor.getSnapshot().matches('open'), true);
-actor.send({ type: 'editor.closed' });
-assert.equal(actor.getSnapshot().matches('closed'), true);
+assert.equal(actor.getSnapshot().can({ type: "editor.closed" }), false);
+actor.send({ type: "editor.opened" });
+assert.equal(actor.getSnapshot().matches("open"), true);
+actor.send({ type: "editor.closed" });
+assert.equal(actor.getSnapshot().matches("closed"), true);
 actor.stop();
 ```
 
