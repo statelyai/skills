@@ -225,10 +225,58 @@ Every invocation reports into the same session, because the URL carries it.
 
 ## Other languages
 
-Post the same protocol messages to the relay's HTTP ingest endpoint
-(`POST https://<relay>/ingest?r=<room>` with `Authorization: Bearer <producer
-token>`; both are in the `STATELY_INSPECT_URL` that `statelyai inspect`
-wrote: the `r` and `producerToken` query parameters). See the SDK docs, "HTTP
-producers". A service that already exports OpenTelemetry traces needs no code
-at all: point its OTLP/HTTP JSON exporter at `https://<relay>/v1/traces?r=<room>`
-with the same bearer token.
+Post JSON to the relay's HTTP ingest endpoint. The `STATELY_INSPECT_URL` that
+`statelyai inspect` wrote has everything: change `ws` to `http`, add `/ingest`
+to the path, keep `r`, and send `producerToken` (hosted sessions only) as a
+bearer token. A batch holds up to 500 messages:
+
+```json
+{
+  "producerId": "shop-server",
+  "messages": [
+    { "type": "@statelyai.system.init", "protocolVersion": 2, "actors": [] },
+    {
+      "type": "@statelyai.system.actorRegistered",
+      "sessionId": "shop-server:order-42", "actorId": "order-42",
+      "parentSessionId": null, "machine": null,
+      "snapshot": { "status": "active", "value": "pending" }
+    },
+    {
+      "type": "@statelyai.system.actorSnapshot",
+      "sessionId": "shop-server:order-42",
+      "snapshot": { "status": "active", "value": "paid" },
+      "event": { "type": "pay" }
+    },
+    { "type": "@statelyai.system.actorStopped", "sessionId": "shop-server:order-42" }
+  ]
+}
+```
+
+- Send `init` once, when the process starts. A second one replaces every actor.
+- Register an actor before its first snapshot. A `sessionId` is
+  `<producerId>:<actorId>`, and `producerId` must differ between processes.
+- Send a snapshot only when `value` changed. For something that changed
+  nothing, send `{ "type": "@statelyai.system.actorEvent", "sessionId", "event" }`.
+- Post in order from one background thread or worker, with a short timeout, and
+  swallow errors, so inspection never slows or breaks a request.
+
+In Python with Django, one queue, one daemon thread and the `post_save` and
+`post_delete` signals chart a model's whole lifecycle:
+
+```python
+def send():
+    messages.put({"type": "@statelyai.system.init", "protocolVersion": 2, "actors": []})
+    while True:
+        body = json.dumps({"producerId": PRODUCER, "messages": [messages.get()]}).encode()
+        headers = {"Content-Type": "application/json", "Authorization": f"Bearer {TOKEN}"}
+        try:
+            urlopen(Request(INGEST_URL, body, headers), timeout=2).read()
+        except OSError:
+            pass  # inspection must never break the app
+
+threading.Thread(target=send, daemon=True).start()
+```
+
+A service that already exports OpenTelemetry traces needs no code at all: point
+its OTLP/HTTP JSON exporter at `https://<relay>/v1/traces?r=<room>` with the
+same bearer token. The relay reads JSON only, not protobuf.

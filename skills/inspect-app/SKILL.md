@@ -70,7 +70,10 @@ needs (`VITE_`, `NEXT_PUBLIC_`, `REACT_APP_`, `EXPO_PUBLIC_`, `PUBLIC_`,
 `NUXT_PUBLIC_`) into `.env.development.local` for browser frameworks (their
 production builds also read `.env.local` and would bundle the token) or
 `.env.local` otherwise, git-ignores it, and prints a one-time viewer link. It
-refuses a file git already tracks. In a monorepo, pass `--env-path
+refuses a file git already tracks. Angular, plain Node, Python and Go do not
+load the file by themselves: read the variable from it when the app starts, or
+in an Angular development build pass the URL to `connect()` yourself (from
+`localStorage`, for example). In a monorepo, pass `--env-path
 apps/web/.env.development.local --env-path apps/api/.env` (repeatable) so every
 process gets the same URL. Running it again reuses the session; a renewed
 session writes to the same files. If the app loads env from somewhere else (a
@@ -246,7 +249,9 @@ The calls that matter:
 - `await stately.flush()` before a serverless function or script returns
   (`connect({ http: true })`).
 
-Hook at choke points; `state` does the diffing:
+Hook at choke points; `state` does the diffing. It still logs the event for an
+unchanged actor, so report only the actors the action touched, never every
+entity on every action:
 
 - **Server request handling**: one middleware or a wrapped broadcast that
   reports `event('server', action, { source: requestSender })`. Allowlist the

@@ -33,6 +33,29 @@ The coding host reads source. Stately stores and displays the resulting estimate
 5. Return the project Features URL, scope and gaps. The user reviews the inventory
    and chooses **Review changes → Save review baseline** before future updates.
 
+## Prove a flow against the running app
+
+Reading source shows what an app should do. Generated tests show what it does.
+Offer them once a flow has requirements, and start with one flow. They need
+local storage (`statelyai.json` with `{ "storage": "local" }`) and the app
+running on this machine.
+
+1. Export the flow as an XState machine in `.statelyai/flows/`, one state for
+   each thing the user can see. Bind each requirement to it: `machine` is
+   `<file>#<export>` and `entityIds` are its states, `<machineId>.<state>`.
+2. Install the test packages in `.statelyai`, away from the app's own
+   dependencies. The app can then use any language or XState version:
+   `npm install --prefix .statelyai -D xstate@beta @xstate/test@beta @playwright/test`,
+   then `npx --prefix .statelyai playwright install chromium`. Git-ignore
+   `.statelyai/node_modules`.
+3. Run `npx statelyai spec tests`. In the `<flow>.sut.ts` it writes, say how a
+   user does each event and what they see in each state. Prefer the app's own
+   end-to-end tests for locators. Give every test its own data, because tests
+   run in parallel. Set the app's address in `playwright.config.ts`.
+4. Commit, then run `npx statelyai spec verify`. When a flow fails, decide
+   whether the adapter, the model or the app is wrong before changing anything.
+   Report a wrong app to the user; never edit the model to hide it.
+
 ## Write for a reader new to the project
 
 - Keep the feature name short. Start the summary with what someone can do.
