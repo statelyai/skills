@@ -74,6 +74,11 @@ export const isNativeCheck = (args) => {
 };
 
 export async function main(args) {
+  const end = args.indexOf('--');
+  if ((end < 0 ? args : args.slice(0, end)).some((arg) => arg === '--help' || arg === '-h')) {
+    console.log(usage);
+    return;
+  }
   const [command, ...paths] =
     isCheckCommand(args[0]) && args[0] !== 'check' ? ['check', ...args] : args;
   if (command === 'check') {

@@ -18,6 +18,7 @@ import {
   readdirSync,
   readFileSync,
   realpathSync,
+  rmSync,
   statSync,
   writeFileSync,
 } from 'node:fs';
@@ -213,13 +214,58 @@ export function changedSourceFiles(root, since) {
   return [...found].sort();
 }
 
+const DOWNLOAD_LIMIT_MS = Number(process.env.STATELY_HOOK_DOWNLOAD_LIMIT_MS ?? 45_000);
+const DOWNLOAD_RETRY_MS = 60 * 60_000;
+
+/**
+ * Checks one file, downloading the pinned tools on first use. A network that
+ * hangs rather than failing would hold up every edit until the host's timeout,
+ * so a download that stalls is not tried again for an hour. The marker is
+ * written first, so it also counts a hook the host killed mid-download.
+ */
+async function checkWithTools(checkSourceFile, payload, file, cwd) {
+  try {
+    return await checkSourceFile(file, { cwd, offline: true });
+  } catch (error) {
+    if (!/is not cached/.test(error?.message)) throw error;
+  }
+  const directory = stateDirectory(payload);
+  const marker = directory && join(directory, 'download-started');
+  if (marker && existsSync(marker) && Date.now() - statSync(marker).mtimeMs < DOWNLOAD_RETRY_MS) return undefined;
+  if (marker) writeFileSync(marker, '', { mode: 0o600 });
+  let timer;
+  let stalled = false;
+  const signal = AbortSignal.timeout(DOWNLOAD_LIMIT_MS);
+  const limit = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      stalled = true;
+      reject(Error('the first-use download stalled; trying again in an hour'));
+    }, DOWNLOAD_LIMIT_MS);
+  });
+  try {
+    return await Promise.race([checkSourceFile(file, { cwd, signal }), limit]);
+  } catch (error) {
+    // Aborting the request can reject just before the timer does.
+    stalled ||= signal.aborted;
+    throw error;
+  } finally {
+    clearTimeout(timer);
+    if (marker && !stalled) rmSync(marker, { force: true });
+  }
+}
+
 async function checkFiles(payload, cwd, candidates) {
   const { checkSourceFile, formatSourceReport } = await import('../skills/stately/scripts/source-check.mjs');
   if (!candidates.length) return undefined;
   // Evals record that the hook ran on a machine file.
   if (process.env.STATELY_HOOK_MARKER) writeFileSync(process.env.STATELY_HOOK_MARKER, '');
   const reports = [];
-  for (const file of candidates) reports.push(await checkSourceFile(file, { cwd }));
+  for (const file of candidates) {
+    const report = await checkWithTools(checkSourceFile, payload, file, cwd);
+    if (!report) return undefined; // Tools unavailable for now; stays unchecked.
+    // A file that only mentions XState holds nothing worth telling the agent.
+    if (report.machines.length || report.findings.length) reports.push(report);
+  }
   remember(payload, candidates);
   const text = formatSourceReport(reports);
   if (!text) return undefined;
@@ -288,6 +334,7 @@ if (isMain) {
     if (output) process.stdout.write(`${JSON.stringify(output)}\n`);
   } catch (error) {
     // Never break the agent's edit loop over a checker failure.
-    process.stderr.write(`Stately after-edit check skipped: ${error?.message ?? error}\n`);
+    // Exit even if a stalled download still holds a socket open.
+    process.stderr.write(`Stately after-edit check skipped: ${error?.message ?? error}\n`, () => process.exit(0));
   }
 }

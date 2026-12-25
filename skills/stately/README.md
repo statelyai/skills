@@ -17,8 +17,8 @@ npx skills add statelyai/skills --skill stately
 ```
 
 In Claude Code, you can also install it as a plugin. The plugin includes the
-`stately`, `xstate-v5`, and `xstate-v6` skills and connects the Stately MCP
-server:
+`stately`, `inspect-app`, `xstate-v5`, and `xstate-v6` skills and connects the
+Stately MCP server:
 
 ```text
 /plugin marketplace add statelyai/skills

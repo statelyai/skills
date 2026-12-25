@@ -21,7 +21,7 @@ import { readFile, writeFile, mkdir } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
-import { mergeImplementations, normalizeModel, parseRules } from './native-check.mjs';
+import { isUnresolvedAssignment, mergeImplementations, normalizeModel, parseRules } from './native-check.mjs';
 import { analyze, conflictingPair, enteredLater, moduleName } from './native-tla.mjs';
 
 export const EXPORTER_NAME = 'stately-native-lean-export';
@@ -337,7 +337,7 @@ export function exportNativeLean({ model: modelInput, rules: rulesInput, module 
       const actionName = action?.resolvedType ?? action?.type;
       const assignments = rules.actions[actionName];
       if (!assignments) {
-        if (actionName === 'xstate.assign' || actionName === 'assign' || actionName === undefined)
+        if (isUnresolvedAssignment(model, actionName))
           fail(`${owner}: action ${actionName ?? '(inline code)'} has no expressions in rules.actions; the native checker would leave it unresolved`);
         continue; // named actions without assignments are side effects the checker ignores
       }

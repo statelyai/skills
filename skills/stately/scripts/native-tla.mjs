@@ -18,7 +18,7 @@ import { readFile, writeFile, mkdir } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
-import { mergeImplementations, normalizeModel, parseRules } from './native-check.mjs';
+import { isUnresolvedAssignment, mergeImplementations, normalizeModel, parseRules } from './native-check.mjs';
 
 export const EXPORTER_NAME = 'stately-native-tla-export';
 export const EXPORTER_VERSION = '1.0.0';
@@ -512,7 +512,7 @@ export function exportNativeTla({ model: modelInput, rules: rulesInput, module =
       const name = action?.resolvedType ?? action?.type;
       const assignments = rules.actions[name];
       if (!assignments) {
-        if (name === 'xstate.assign' || name === 'assign' || name === undefined)
+        if (isUnresolvedAssignment(model, name))
           fail(`${owner}: action ${name ?? '(inline code)'} has no expressions in rules.actions; the native checker would leave it unresolved`);
         continue; // named actions without assignments are side effects the checker ignores
       }

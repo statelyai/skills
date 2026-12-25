@@ -76,8 +76,8 @@ process gets the same URL. Running it again reuses the session; a renewed
 session writes to the same files. If the app loads env from somewhere else (a
 `.env` only, a process manager, Docker Compose), add the same variable there
 or tell the person where to put it. For a local relay, pass `--relay
-ws://localhost:4242` after starting one with
-`npx -p @statelyai/sdk -p ws stately-sdk relay --port 4242`.
+ws://localhost:4242` after installing `ws` beside `@statelyai/sdk` and starting
+one with `npx stately-sdk relay --port 4242`.
 
 ## 2. Pick the path
 

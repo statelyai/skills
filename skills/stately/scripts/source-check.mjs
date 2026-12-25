@@ -106,13 +106,114 @@ function functionTransitions(ts, text, file) {
   return found;
 }
 
+/**
+ * Position of the first state or transition whose name or content is only known
+ * by running code (an enum key, an import, a loop), or undefined. The static
+ * reader leaves these out, so the model it returns is missing exits and states.
+ */
+function unreadPart(ts, text, file) {
+  const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+  const constants = new Map();
+  const functions = new Set();
+  const assigned = new Set();
+  const collect = (node) => {
+    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer) {
+      const value = unwrap(node.initializer);
+      if (ts.isArrowFunction(value) || ts.isFunctionExpression(value)) functions.add(node.name.text);
+      else if (node.parent.flags & ts.NodeFlags.Const) constants.set(node.name.text, value);
+    } else if (ts.isFunctionDeclaration(node) && node.name) functions.add(node.name.text);
+    else if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
+      let target = node.left;
+      while (ts.isElementAccessExpression(target) || ts.isPropertyAccessExpression(target)) target = target.expression;
+      if (target !== node.left && ts.isIdentifier(target)) assigned.add(target.text);
+    }
+    ts.forEachChild(node, collect);
+  };
+  const unwrap = (node) => {
+    while (ts.isParenthesizedExpression(node) || ts.isAsExpression(node) || ts.isSatisfiesExpression?.(node)) node = node.expression;
+    return node;
+  };
+  const nameOf = (name) => (ts.isIdentifier(name) || ts.isStringLiteralLike(name) || ts.isNumericLiteral(name) ? name.text : undefined);
+  /** The value an expression names in this file, or undefined when it comes from elsewhere. */
+  const resolveValue = (node, depth = 0) => {
+    node = unwrap(node);
+    if (depth > 20) return undefined;
+    if (ts.isIdentifier(node))
+      return constants.has(node.text) && !assigned.has(node.text) ? resolveValue(constants.get(node.text), depth + 1) : undefined;
+    if (ts.isPropertyAccessExpression(node)) {
+      const owner = resolveValue(node.expression, depth + 1);
+      if (!owner || !ts.isObjectLiteralExpression(owner)) return undefined;
+      const property = owner.properties.find((item) => item.name && nameOf(item.name) === node.name.text);
+      return property && ts.isPropertyAssignment(property) ? resolveValue(property.initializer, depth + 1) : undefined;
+    }
+    return node;
+  };
+  const isLocalCall = (node) => ts.isCallExpression(node) && ts.isIdentifier(node.expression) && functions.has(node.expression.text);
+  /** The first unread part of an `on`, `after` or `states` map, or (kind `state`) of one state. */
+  const inspect = (expression, kind, depth = 0) => {
+    const value = resolveValue(expression);
+    if (!value || depth > 20) return expression;
+    if (isLocalCall(value)) return undefined;
+    if (kind === 'state' && ts.isCallExpression(value) && ts.isPropertyAccessExpression(value.expression) && value.expression.name.text === 'createStateConfig')
+      return value.arguments[0] ? inspect(value.arguments[0], kind, depth + 1) : undefined;
+    if (!ts.isObjectLiteralExpression(value)) return expression;
+    for (const property of value.properties) {
+      if (ts.isSpreadAssignment(property)) {
+        const found = inspect(property.expression, kind, depth + 1);
+        if (found) return property;
+      } else if (ts.isComputedPropertyName(property.name)) {
+        const name = resolveValue(property.name.expression);
+        if (!name || !(ts.isStringLiteralLike(name) || ts.isNumericLiteral(name))) return property;
+      }
+      if (kind === 'states' && !ts.isSpreadAssignment(property)) {
+        const state = ts.isPropertyAssignment(property) ? property.initializer : ts.isShorthandPropertyAssignment(property) ? property.name : undefined;
+        if (!state || inspect(state, 'state', depth + 1)) return property;
+      }
+      if (kind === 'transitions') {
+        // A named transition from another file: its target is unknown.
+        const transition = ts.isPropertyAssignment(property) ? unwrap(property.initializer) : ts.isShorthandPropertyAssignment(property) ? property.name : undefined;
+        if (!transition || (ts.isIdentifier(transition) && (transition.text === 'undefined' || functions.has(transition.text)))) continue;
+        if ((ts.isIdentifier(transition) || ts.isPropertyAccessExpression(transition)) && !resolveValue(transition)) return property;
+        if (ts.isCallExpression(transition) && !isLocalCall(transition)) return property;
+      }
+    }
+    return undefined;
+  };
+  const MAPS = { states: 'states', on: 'transitions', after: 'transitions' };
+  let first;
+  const visit = (node) => {
+    if (first) return;
+    const map = ts.isPropertyAssignment(node) || ts.isShorthandPropertyAssignment(node) ? nameOf(node.name) : undefined;
+    if (map && Object.hasOwn(MAPS, map)) {
+      // Names used as a state or event (`states: { on: {...} }`) hold a state, not a map.
+      const owner = node.parent.parent;
+      const isEntry = ts.isPropertyAssignment(owner) && Object.hasOwn(MAPS, nameOf(owner.name) ?? '');
+      const found = isEntry ? undefined : inspect(ts.isPropertyAssignment(node) ? node.initializer : node.name, MAPS[map]);
+      if (found) first = found.getStart(source);
+    }
+    ts.forEachChild(node, visit);
+  };
+  collect(source);
+  visit(source);
+  return first;
+}
+
+/** The first syntax error, or undefined. Flow files are left alone: TypeScript cannot parse them. */
+function syntaxError(ts, text, file) {
+  if (/@flow\b/.test(text)) return undefined;
+  const extension = extname(file).toLowerCase();
+  const kind = extension === '.tsx' ? ts.ScriptKind.TSX : /^\.[cm]?ts$/.test(extension) ? ts.ScriptKind.TS : ts.ScriptKind.JSX;
+  const [error] = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, false, kind).parseDiagnostics ?? [];
+  return error && { start: error.start, message: ts.flattenDiagnosticMessageText(error.messageText, ' ') };
+}
+
 let loaded;
-async function loadTools({ file, offline, progress, xstate: suppliedXState }) {
+async function loadTools({ file, offline, signal, progress, xstate: suppliedXState }) {
   if (loaded && (!suppliedXState || loaded.xstate === suppliedXState)) return loaded;
   if (!globalThis.__statelyTypeScript) {
     // The pinned, hash-checked compiler, never the workspace's own copy.
     const { ensureTypeScript } = await import('./toolchain.mjs');
-    const { file: compiler } = await ensureTypeScript({ offline, progress });
+    const { file: compiler } = await ensureTypeScript({ offline, signal, progress });
     globalThis.__statelyTypeScript = createRequire(import.meta.url)(compiler);
   }
   const [source, check, structure] = await Promise.all([
@@ -185,14 +286,28 @@ function rulesFor(file, machineId, count) {
  * `{ file, machines: [{ id, findings, states }], findings, problems }`, where
  * `problems` counts error findings across the file.
  */
-export async function checkSourceFile(file, { cwd = process.cwd(), offline = false, progress = () => {}, rules: rulesPath, xstate: suppliedXState } = {}) {
+export async function checkSourceFile(file, { cwd = process.cwd(), offline = false, signal, progress = () => {}, rules: rulesPath, xstate: suppliedXState } = {}) {
   file = resolve(cwd, file);
   const display = relative(cwd, file) || file;
   const report = { file: display, machines: [], findings: [], problems: 0 };
   if (statSync(file).size > MAX_SOURCE_BYTES) return { ...report, skipped: 'file is larger than 1 MB' };
   const text = readFileSync(file, 'utf8');
   if (!mayDefineMachine(file, text)) return { ...report, skipped: 'no XState machine' };
-  const { source, check, structure, xstate } = await loadTools({ file, offline, progress, xstate: suppliedXState });
+  const { source, check, structure, xstate } = await loadTools({ file, offline, signal, progress, xstate: suppliedXState });
+
+  // A half-written file reads as a different machine, so report only the syntax error.
+  const invalid = syntaxError(globalThis.__statelyTypeScript, text, file);
+  if (invalid) {
+    const { line, column } = lineOf(text, invalid.start);
+    report.findings.push({
+      kind: 'syntax-error',
+      severity: 'error',
+      line,
+      column,
+      message: `${display}:${line}:${column} Syntax error, so its machines were not checked: ${invalid.message}`,
+    });
+    return { ...report, problems: 1 };
+  }
 
   for (const diagnostic of source.analyzeV6Transitions(text, file)) {
     const { line, column } = lineOf(text, diagnostic.start);
@@ -243,6 +358,13 @@ export async function checkSourceFile(file, { cwd = process.cwd(), offline = fal
     });
   }
   const functions = functionTransitions(globalThis.__statelyTypeScript, text, file);
+  const unread = entries.length ? unreadPart(globalThis.__statelyTypeScript, text, file) : undefined;
+  if (unread !== undefined)
+    report.findings.push({
+      kind: 'not-checked',
+      severity: 'info',
+      message: `Some states or transitions come from other files or are named by code (first at line ${lineOf(text, unread).line}), so dead ends, unreachable states and rules are not reported.`,
+    });
   for (const [index, entry] of entries.entries()) {
     const id = typeof entry.config?.id === 'string' ? entry.config.id : `machine ${index + 1}`;
     const config = entry.config;
@@ -251,13 +373,26 @@ export async function checkSourceFile(file, { cwd = process.cwd(), offline = fal
     try {
       const structural = structure.structuralFindings({ config, xstate });
       machine.states = structural.states;
+      // createFSM has no final states (`type` is a type error there), so a
+      // state with no transitions is the only way to end one.
+      if (entry.factory === 'createFSM')
+        for (const finding of structural.findings)
+          if (finding.kind === 'dead-end')
+            Object.assign(finding, {
+              severity: 'info',
+              message: `No event leaves state "${finding.state}". createFSM has no final states, so this is right if the flow ends there; otherwise add the missing transition (retry, cancel, reset).`,
+            });
       machine.findings.push(
-        ...structural.findings.filter((finding) => !(computed.length && finding.kind === 'unreachable')),
+        ...structural.findings.filter(
+          (finding) =>
+            !(computed.length && finding.kind === 'unreachable') &&
+            !(unread !== undefined && ['unreachable', 'dead-end'].includes(finding.kind)),
+        ),
       );
     } catch (error) {
       const message = String(error?.message ?? error).replace(/^native-check:\s*/, '');
       // An invalid target or initial state is an authoring error, not a checker limit.
-      const invalid = /unknown|not found|does not exist|invalid|no state/i.test(message);
+      const invalid = unread === undefined && /unknown|not found|does not exist|invalid|no state/i.test(message);
       machine.findings.push({ kind: invalid ? 'invalid-machine' : 'not-checked', severity: invalid ? 'error' : 'info', message: invalid ? `Machine is invalid: ${message}` : `Not checked: ${message}` });
       continue;
     }
@@ -267,21 +402,28 @@ export async function checkSourceFile(file, { cwd = process.cwd(), offline = fal
     try {
       const rules = JSON.parse(readFileSync(rulesFile, 'utf8'));
       const verdicts = ruleFindings(check, xstate, config, rules, machine.rules);
-      if (functions.length) {
+      if (functions.length || unread !== undefined) {
         // A function transition's conditions and context updates are not in the
-        // statically read model, so neither verdict describes the machine.
-        const { line } = lineOf(text, functions[0]);
+        // statically read model, so neither verdict describes the machine. The
+        // same goes for states and transitions the reader left out.
+        const { line } = lineOf(text, unread ?? functions[0]);
+        const cause =
+          unread === undefined
+            ? `transitions written as functions (first at line ${line}) are read without their conditions and context updates`
+            : `states or transitions from other files or named by code (first at line ${line}) are not read`;
         for (const verdict of verdicts)
           if (verdict.kind !== 'rule-not-checked')
             Object.assign(verdict, {
               kind: 'rule-not-checked',
               severity: 'info',
-              message: `Rule "${verdict.rule}" not checked: transitions written as functions (first at line ${line}) are read without their conditions and context updates, so the checker cannot decide it. Confirm it with a test that sends the events.`,
+              message: `Rule "${verdict.rule}" not checked: ${cause}, so the checker cannot decide it. Confirm it with a test that sends the events.`,
             });
       }
       machine.findings.push(...verdicts);
     } catch (error) {
-      machine.findings.push({ kind: 'rules-error', severity: 'error', message: `Rules file ${machine.rules} could not be checked: ${String(error?.message ?? error).replace(/^native-check:\s*/, '')}` });
+      // The rule may name a state or event that was not read.
+      const unreadName = unread !== undefined && /unknown/i.test(String(error?.message));
+      machine.findings.push({ kind: unreadName ? 'not-checked' : 'rules-error', severity: unreadName ? 'info' : 'error', message: `Rules file ${machine.rules} could not be checked: ${String(error?.message ?? error).replace(/^native-check:\s*/, '')}` });
     }
   }
   report.problems =

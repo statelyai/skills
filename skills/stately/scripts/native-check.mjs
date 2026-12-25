@@ -255,7 +255,7 @@ const lifecycleEventParts = (eventType, sourceId) => {
       },
     };
   }
-  const actor = /^xstate\.(done|error)\.actor\.(.+)$/.exec(eventType);
+  const actor = /^xstate\.(done|error|timeout)\.actor\.(.+)$/.exec(eventType) ?? /^xstate\.(snapshot)\.(?!actor$)(.+)$/.exec(eventType);
   if (actor) return { type: `xstate.${actor[1]}.actor`, matches: { actorId: actor[2] } };
   return null;
 };
@@ -280,6 +280,7 @@ function normalizeXGraph(graph) {
       key: node.data.key,
       parentId: node.parentId ?? null,
       rawType: node.data.type ?? null,
+      routable: node.data.route != null,
       history: node.data.history ?? false,
       initialId: node.data.initialId ?? null,
       initialInput: node.data.initialInput,
@@ -340,6 +341,7 @@ function normalizeXStateConfig(config) {
       key,
       parentId,
       rawType: state.type ?? null,
+      routable: state.route != null,
       history: state.type === 'history' ? state.history ?? 'shallow' : false,
       initialId: null,
       initialTarget: state.initial != null ? initialTarget : null,
@@ -381,10 +383,13 @@ function normalizeXStateConfig(config) {
     if (state.always) addEdges('', state.always);
     for (const [delay, value] of Object.entries(state.after ?? {})) addEdges(`xstate.after.${delay}.${id}`, value);
     if (state.onDone) addEdges(`xstate.done.state.${id}`, state.onDone);
+    if (state.onTimeout) addEdges(`xstate.timeout.${id}`, state.onTimeout);
     for (const [invokeIndex, invoke] of [].concat(state.invoke ?? []).entries()) {
       const actorId = invoke.id ?? `${id}:${invokeIndex}`;
       if (invoke.onDone) addEdges(`xstate.done.actor.${actorId}`, invoke.onDone);
       if (invoke.onError) addEdges(`xstate.error.actor.${actorId}`, invoke.onError);
+      if (invoke.onSnapshot) addEdges(`xstate.snapshot.${actorId}`, invoke.onSnapshot);
+      if (invoke.onTimeout) addEdges(`xstate.timeout.actor.${actorId}`, invoke.onTimeout);
     }
   };
   const resolveTarget = (target, sourceId, parentId) => {
@@ -455,6 +460,7 @@ function finishTree(nodes, edges, initialContext = {}, implementations = {}) {
   };
   for (const node of nodes.values()) {
     if (node.history) fail(`history states are not supported (${node.id})`);
+    if (node.routable) fail(`routes are not supported (${node.id})`);
     if (node.rawType === 'choice') fail(`choice pseudo-states are not supported (${node.id})`);
     node.type =
       node.rawType === 'parallel'
@@ -528,17 +534,33 @@ export function extractExpression(source) {
     .replace(/!==/g, '!=');
   if (/\b(?:context|snapshot|self|system|this|new|function|await|=>)\b|[\[\]{}=](?!=)/.test(body.replace(/[!<>=]=/g, ''))) return null;
   try {
-    return parseExpression(body);
+    const ast = parseExpression(body);
+    // The rules grammar divides integers; JavaScript keeps the fraction.
+    return usesDivision(ast) ? null : ast;
   } catch {
     return null;
   }
 }
 
+const usesDivision = (ast) =>
+  record(ast) && (ast.op === '/' || Object.values(ast).flat().some(usesDivision));
+
+/** Whether action code can assign context or raise an event, by the calls and results XState reads. */
+const changesState = (source) => {
+  // `({ context: ctx }) =>` only reads context, so parameter lists are left out.
+  const code = source.replace(/\(\s*\{[^{}]*\}[^(){}]*\)\s*(?==>|\{)/g, '');
+  return (
+    /\b(?:assign|enqueueActions|raise|choose|pure)\b|\bcontext\s*:/.test(code) ||
+    /(?:\breturn\s*|=>\s*\(\s*)\{\s*(?:[^{}]*,\s*)?context\s*[,}]/.test(code)
+  );
+};
+
 /** `{ key: expr, ... }` object literal bodies (assign objects) reduced to [key, ast] pairs, or null. */
 export function extractAssignments(source) {
   if (typeof source !== 'string') return null;
   let body = source.trim().replace(/;\s*$/, '');
-  body = body.replace(/^(?:\(?\s*(?:\{[^}]*\}|\w+)?\s*(?:,\s*(?:\{[^}]*\}|\w+))*\s*\)?\s*=>\s*)/, '');
+  body = body.replace(/^assign\(([\s\S]*?),?\s*\)$/, '$1').trim();
+  if (!body.startsWith('{')) body = body.replace(/^(?:\(?\s*(?:\{[^}]*\}|\w+)?\s*(?:,\s*(?:\{[^}]*\}|\w+))*\s*\)?\s*=>\s*)/, '');
   const block = body.match(/^\{\s*return\s+([\s\S]*?);?\s*\}$/);
   if (block) body = block[1];
   if (/^\(([\s\S]*)\)$/.test(body)) body = body.slice(1, -1).trim();
@@ -556,18 +578,22 @@ export function extractAssignments(source) {
   parts.push(inner.slice(start));
   for (const part of parts) {
     if (!part.trim()) continue;
-    const match = part.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)\s*:\s*([\s\S]+)$/);
+    const match = part.match(/^\s*(["']?)([A-Za-z_][A-Za-z0-9_]*)\1\s*:\s*([\s\S]+)$/);
     if (!match) return null;
-    const ast = extractExpression(match[2]);
+    const ast = extractExpression(match[3]);
     if (!ast) return null;
-    pairs.push([match[1], ast]);
+    pairs.push([match[2], ast]);
   }
   return pairs.length ? pairs : null;
 }
 
 /** Guard and action expressions found in the model, keyed by name; explicit rules win. */
 export function extractImplementations(model) {
-  const guards = {}, actions = {}, skipped = [];
+  const guards = Object.create(null), actions = Object.create(null), skipped = [];
+  // Actions whose code changes state in a way the rules grammar cannot express.
+  const opaque = (model.opaqueActions = new Set());
+  // Of those, the ones that only assign context.
+  const assigns = new Set();
   const literal = (value) => ({ lit: value });
   for (const item of model.implementations.guards ?? []) {
     const ast = extractExpression(item.code?.body);
@@ -577,7 +603,13 @@ export function extractImplementations(model) {
   for (const item of model.implementations.actions ?? []) {
     const pairs = extractAssignments(item.code?.body);
     if (pairs) actions[item.name ?? item.id] = pairs;
-    else if (item.code?.body) skipped.push(`action ${item.name ?? item.id}`);
+    else if (item.code?.body) {
+      skipped.push(`action ${item.name ?? item.id}`);
+      if (changesState(item.code.body)) {
+        opaque.add(item.name ?? item.id);
+        if (!/\b(?:enqueueActions|raise|choose|pure)\b/.test(item.code.body)) assigns.add(item.name ?? item.id);
+      }
+    }
   }
   for (const edge of model.edges) {
     const guard = edge.guard;
@@ -589,6 +621,12 @@ export function extractImplementations(model) {
   }
   const assignActions = [...model.nodes.values()].flatMap((node) => [...node.entry, ...node.exit]).concat(model.edges.flatMap((edge) => edge.actions));
   for (const action of assignActions) {
+    const code = action?.type === 'xstate.choose' ? JSON.stringify(action.params ?? {}) : action?.params?.code;
+    if (['xstate.expr', 'xstate.enqueue', 'xstate.choose'].includes(action?.type) && typeof code === 'string' && changesState(code)) {
+      action.resolvedType = `inline action ${code.replace(/\s+/g, ' ').slice(0, 60)}`;
+      opaque.add(action.resolvedType);
+      skipped.push(action.resolvedType);
+    }
     if (action?.type !== 'xstate.assign' || !record(action.params)) continue;
     const assignment = record(action.params.assignment) ? action.params.assignment : action.params;
     const pairs = [];
@@ -607,8 +645,12 @@ export function extractImplementations(model) {
       actions[name] = pairs;
     } else skipped.push(`xstate.assign ${JSON.stringify(assignment).slice(0, 60)}`);
   }
-  return { guards, actions, skipped };
+  return { guards, actions, skipped, assigns };
 }
+
+/** Whether an action without expressions may still change context, so skipping it would be unsound. */
+export const isUnresolvedAssignment = (model, name) =>
+  name === 'xstate.assign' || name === 'assign' || name === undefined || Boolean(model.opaqueActions?.has(name));
 
 /**
  * Adds the guards and assignments extracted from the model's inline implementations
@@ -617,12 +659,26 @@ export function extractImplementations(model) {
  */
 export function mergeImplementations(model, rules) {
   const extracted = extractImplementations(model);
+  const named = new Set((model.implementations.actions ?? []).map((item) => item.name ?? item.id));
   for (const [name, ast] of Object.entries(extracted.guards)) rules.guards[name] ??= ast;
   for (const [name, pairs] of Object.entries(extracted.actions)) {
     if (rules.actions[name]) continue;
-    for (const [variable] of pairs) if (!rules.domains[variable]) fail(`extracted action ${name} assigns ${variable}, which has no context domain (declare it in rules.context)`);
-    rules.actions[name] = pairs;
+    const undeclared = pairs.find(([variable]) => !rules.domains[variable]);
+    // Assignments found in named code stay unresolved until the rules file gives
+    // the variable a domain; ones written in the model itself must have one.
+    if (undeclared && !named.has(name)) fail(`extracted action ${name} assigns ${undeclared[0]}, which has no context domain (declare it in rules.context)`);
+    if (undeclared) {
+      model.opaqueActions.add(name);
+      extracted.assigns.add(name);
+    } else rules.actions[name] = pairs;
   }
+  // A named action known to assign context, without an expression, leaves stale values.
+  // That matters only when a rule or guard reads context.
+  const read = new Set();
+  for (const rule of rules.rules) expressionRefs(rule.when, read), expressionRefs(rule.then, read);
+  for (const guard of Object.values(rules.guards)) expressionRefs(guard, read);
+  if (![...read].some((ref) => !ref.startsWith('event.')))
+    for (const name of extracted.assigns) model.opaqueActions.delete(name);
   return extracted;
 }
 
@@ -649,7 +705,7 @@ export function parseRules(input) {
   for (const key of Object.keys(input))
     if (!['context', 'init', 'guards', 'actions', 'events', 'rules', 'bounds', 'fairness', 'assumptions', 'citations'].includes(key))
       fail(`unknown rules key ${key}`);
-  const domains = {};
+  const domains = Object.create(null);
   for (const [name, spec] of Object.entries(input.context ?? {})) {
     if (Array.isArray(spec)) domains[name] = { kind: 'enum', values: spec };
     else if (spec === 'bool' || spec === 'boolean') domains[name] = { kind: 'bool' };
@@ -657,9 +713,9 @@ export function parseRules(input) {
       domains[name] = { kind: 'int', min: spec.min, max: spec.max };
     else fail(`context domain ${name} must be [values], "bool", or {min,max}`);
   }
-  const guards = {};
+  const guards = Object.create(null);
   for (const [name, source] of Object.entries(input.guards ?? {})) guards[name] = parseExpression(source);
-  const actions = {};
+  const actions = Object.create(null);
   for (const [name, assignments] of Object.entries(input.actions ?? {})) {
     if (!record(assignments)) fail(`action ${name} must map variables to expressions`);
     actions[name] = Object.entries(assignments).map(([variable, source]) => {
@@ -676,12 +732,19 @@ export function parseRules(input) {
   const rules = (input.rules ?? []).map((rule, index) => {
     if (!record(rule) || !RULE_KINDS.includes(rule.kind)) fail(`rule ${index} needs kind in ${RULE_KINDS.join('/')}`);
     const id = rule.id ?? `rule_${index}`;
+    const parse = (field, source) => {
+      try {
+        return parseExpression(source);
+      } catch (error) {
+        fail(`rule ${id}: ${field} (${rule.kind}): ${error.message.replace(/^native-check: /, '')}. Name states with in('State.path'), context variables by name, and combine with && || ! == !=`);
+      }
+    };
     const compiled = { id, kind: rule.kind, description: rule.description };
     if (['never', 'initially', 'reachable', 'eventually', 'eventually-always'].includes(rule.kind))
-      compiled.then = parseExpression(rule.when ?? rule.then);
+      compiled.then = parse(rule.kind === 'never' ? 'when' : 'then', rule.when ?? rule.then);
     if (rule.kind === 'leads-to') {
-      compiled.when = parseExpression(rule.when);
-      compiled.then = parseExpression(rule.then);
+      compiled.when = parse('when', rule.when);
+      compiled.then = parse('then', rule.then);
     }
     if (rule.kind === 'no-dead-ends') compiled.allowFinal = rule.allowFinal !== false;
     return compiled;
@@ -946,7 +1009,7 @@ class Engine {
       const name = action?.resolvedType ?? action?.type;
       const assignments = this.rules.actions[name];
       if (!assignments) {
-        if (name === 'xstate.assign' || name === 'assign' || name === undefined) {
+        if (isUnresolvedAssignment(this.model, name)) {
           this.diagnostics.unresolvedActions.add(name ?? '(inline code)');
           this.diagnostics.unresolvedEdges.add(ownerId);
           this.collector.unresolved = true;
@@ -1450,7 +1513,7 @@ export function check({ model: modelInput, rules: suppliedRules, modelContent, r
     for (const id of members) for (const step of byId(id).steps) if (members.has(step.to)) taken.add(step.eventType);
     return rules.fairness.events.every((event) => taken.has(event) || [...members].some((id) => !enabledEvents(byId(id)).has(event)));
   };
-  const shortestPath = (targetPredicate, resolvedOnly = false, from = null) => {
+  const shortestPath = (targetPredicate, resolvedOnly = false, from = null, inside = () => true) => {
     const parent = new Map();
     const queue = (from ?? explored.filter((state) => state.initial).map((state) => state.id)).filter(
       (id) => !(resolvedOnly && from === null && !byId(id).resolvedStart),
@@ -1465,7 +1528,7 @@ export function check({ model: modelInput, rules: suppliedRules, modelContent, r
         return path;
       }
       for (const step of byId(id).steps)
-        if (!parent.has(step.to) && !(resolvedOnly && step.unresolved))
+        if (!parent.has(step.to) && !(resolvedOnly && step.unresolved) && inside(byId(step.to)))
           parent.set(step.to, { from: id, step }), queue.push(step.to);
     }
     return null;
@@ -1491,12 +1554,14 @@ export function check({ model: modelInput, rules: suppliedRules, modelContent, r
   };
   /**
    * Lasso search for liveness: from `startIds` through `inside` states, find a run that
-   * stays inside forever and whose loop satisfies `loopBad`. Returns { path, loopStart,
-   * stutters } with path from an initial state, or null.
+   * stays inside forever and whose loop visits a `bad` state. Returns { path, loopStart,
+   * stutters } with path from one of `startIds`, or null.
    */
-  const lasso = (startIds, inside, loopBad = () => true) => {
+  const lasso = (startIds, inside, bad = () => true) => {
     const region = new Set();
-    const queue = [...startIds].filter((id) => inside(byId(id)));
+    const starts = [...startIds].filter((id) => inside(byId(id)));
+    const pathTo = (target) => shortestPath(target, false, [...starts], inside);
+    const queue = [...starts];
     for (const id of queue) region.add(id);
     while (queue.length) {
       tick();
@@ -1505,17 +1570,17 @@ export function check({ model: modelInput, rules: suppliedRules, modelContent, r
     }
     const reachable = (id) => region.has(id);
     if (rules.fairness.kind === 'none') {
-      const path = shortestPath((state) => reachable(state.id) && !state.boundary && loopBad(new Set([state.id])));
+      const path = pathTo((state) => !state.boundary && bad(state));
       return path && { path, loopStart: path.length - 1, stutters: true, stuck: false };
     }
-    const dead = shortestPath((state) => reachable(state.id) && state.expanded && !state.boundary && !state.steps.length && loopBad(new Set([state.id])));
+    const dead = pathTo((state) => state.expanded && !state.boundary && !state.steps.length && bad(state));
     if (dead) return { path: dead, loopStart: dead.length - 1, stutters: true, stuck: true };
-    const bad = components(byId, [...region], (state) => reachable(state.id) && !state.boundary)
-      .filter((component) => component.nontrivial && loopBad(component.members) && fairLoop(component.members));
+    const candidates = components(byId, [...region], (state) => reachable(state.id) && !state.boundary)
+      .filter((component) => component.nontrivial && [...component.members].some((id) => bad(byId(id))) && fairLoop(component.members));
     let best = null;
-    for (const component of bad) {
+    for (const component of candidates) {
       tick();
-      const prefix = shortestPath((state) => component.members.has(state.id));
+      const prefix = pathTo((state) => component.members.has(state.id) && bad(state));
       if (!prefix || (best && prefix.length >= best.prefix.length)) continue;
       best = { prefix, component };
     }
@@ -1574,6 +1639,11 @@ export function check({ model: modelInput, rules: suppliedRules, modelContent, r
   const stepId = (from, step) => `${from}>${step.to}:${step.event}:${step.edgeIds.join('+')}`;
   const unresolvedNote = () =>
     `unresolved guards/actions: ${[...diagnostics.unresolvedGuards, ...diagnostics.unresolvedActions].join('; ')}`;
+  const unknownVariables = (rule) => {
+    const known = (ref) => ref.startsWith('event.') || explored.every((state) => Object.hasOwn(state.context, ref.split('.')[0]));
+    const names = [...expressionRefs(rule.then, expressionRefs(rule.when))].filter((ref) => !known(ref));
+    return `the predicate references unknown variables in some state${names.length ? `: ${names.join(', ')}. Give each a domain in rules.context and write it without a context. prefix` : ''}`;
+  };
   const undecidable = (expression) => explored.some((state) => evalIn(state, expression) === null);
 
   // Rule evaluation gets its own timeoutMs window so a slow exploration still leaves
@@ -1595,9 +1665,9 @@ export function check({ model: modelInput, rules: suppliedRules, modelContent, r
         const path = certain ?? shortestPath(forbidden);
         if (certain) emit(rule, 'broken', undefined, { path: certain });
         else if (path) emit(rule, 'not-checked', `a path reaches the forbidden condition but crosses ${unresolvedNote()}; it may be spurious`);
-        else if (undecidable(rule.then)) emit(rule, 'not-checked', 'the predicate references unknown variables in some state');
+        else if (undecidable(rule.then)) emit(rule, 'not-checked', unknownVariables(rule));
         else if (!complete) emit(rule, 'not-checked', incompleteReason);
-        else if (underApproximated) emit(rule, 'not-checked', `an unresolved assignment kept a stale value; ${unresolvedNote()}`);
+        else if (underApproximated) emit(rule, 'not-checked', `an unresolved assignment kept a stale value; ${unresolvedNote()}. Give its assignments in rules.actions and the variable a domain in rules.context`);
         else emit(rule, 'holds', anyUnresolved ? `holds under over-approximation of ${unresolvedNote()}` : undefined);
       } else if (rule.kind === 'initially') {
         const initials = explored.filter((state) => state.initial);
@@ -1615,7 +1685,7 @@ export function check({ model: modelInput, rules: suppliedRules, modelContent, r
       } else if (rule.kind === 'reachable') {
         const goal = (state) => evalIn(state, rule.then) === true;
         if (undecidable(rule.then)) {
-          emit(rule, 'not-checked', 'the predicate references unknown variables in some state');
+          emit(rule, 'not-checked', unknownVariables(rule));
           continue;
         }
         const certain = shortestPath(goal, true);
@@ -1641,7 +1711,7 @@ export function check({ model: modelInput, rules: suppliedRules, modelContent, r
           continue;
         }
         if (undecidable(rule.then) || (rule.when && undecidable(rule.when))) {
-          emit(rule, 'not-checked', 'the predicate references unknown variables in some state');
+          emit(rule, 'not-checked', unknownVariables(rule));
           continue;
         }
         const goal = (state) => evalIn(state, rule.then) === true;
@@ -1652,7 +1722,7 @@ export function check({ model: modelInput, rules: suppliedRules, modelContent, r
         const found =
           rule.kind === 'eventually-always'
             ? // <>[]P fails on a run that keeps leaving P: a loop or dead end with some state outside P.
-              lasso(startIds, () => true, (members) => [...members].some((id) => !goal(byId(id))))
+              lasso(startIds, () => true, (state) => !goal(state))
             : lasso(startIds, (state) => !goal(state));
         if (!found) {
           emit(rule, 'holds');

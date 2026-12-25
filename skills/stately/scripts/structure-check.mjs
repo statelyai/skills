@@ -12,12 +12,14 @@ export const STRUCTURAL_LIMITS = { maxStates: 5000, timeoutMs: 5000 };
  * this model never enters is unreachable in the real machine. Only state node,
  * transition and invoke fields are touched: state and event names stay as written.
  */
-const DROPPED_STATE_FIELDS = new Set(['entry', 'exit', 'context', 'guards', 'actors', 'delays', 'schemas', 'meta', 'data', 'timeout']);
+const DROPPED_STATE_FIELDS = new Set(['entry', 'exit', 'context', 'guards', 'actors', 'delays', 'schemas', 'meta', 'data', 'timeout', 'route']);
 const DROPPED_TRANSITION_FIELDS = new Set(['actions', 'meta']);
 export function structuralConfig(config) {
   let guards = 0;
   let computedTargets = 0;
   let timeouts = 0;
+  // XState v6 `route`: an event on the root enters the state from anywhere.
+  const routes = [];
   const transition = (value) => {
     if (Array.isArray(value)) return value.map(transition);
     if (!value || typeof value !== 'object') return value;
@@ -46,6 +48,11 @@ export function structuralConfig(config) {
     // A deadline (`timeout` + `onTimeout`, on the state or an invocation) may fire
     // at any time, so it is explored as one more event the state handles.
     const deadlines = [];
+    if (state !== config && state.route && typeof state.id === 'string')
+      routes.push({
+        target: `#${state.id}`,
+        ...(state.route.guard || state.route['@type'] || typeof state.route !== 'object' ? { guard: `condition ${++guards}` } : {}),
+      });
     for (const [field, value] of Object.entries(state)) {
       if (DROPPED_STATE_FIELDS.has(field)) continue;
       if (field === 'states')
@@ -73,7 +80,12 @@ export function structuralConfig(config) {
     }
     return out;
   };
-  return { config: node(config), computedTargets };
+  const structural = node(config);
+  if (routes.length) {
+    structural.on = { ...(structural.on ?? {}) };
+    routes.forEach((route, index) => (structural.on[`stately.route.${index + 1}`] = route));
+  }
+  return { config: structural, computedTargets };
 }
 
 function stateLabel(model, id) {

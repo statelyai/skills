@@ -180,7 +180,8 @@ from the implementation.
   false. A guard read again after an action changes the context is split again.
   This over-approximates behavior.
 - An `assign` action with no expression marks the step unresolved. Its effect
-  on context is unknown.
+  on context is unknown. The same applies to an action whose code in the model
+  assigns context or raises an event in a form the checker cannot read.
 
 The report lists every unresolved guard and action.
 

@@ -47,9 +47,8 @@ saves. Copy each returned link exactly as the tool returned it, and say so when
 the tool returns no link. Without a connection or sign-in, give an XState v6
 config (JSON or TypeScript) the user can import into Stately, and say how to
 sign in (in Claude Code, run `/mcp` and authenticate `stately`; in Codex, run
-`codex mcp login stately`). Mermaid appears only in comments posted to a pull
-request, next to the Stately link, because reviewers may lack project access
-and GitHub renders Mermaid inline.
+`codex mcp login stately`). Never put Mermaid in a comment posted to a pull
+request. Link to the diagram in Stately instead.
 
 When multiple Stately tool prefixes are available, treat each as a separate
 connection. Keep the connection that saved or successfully read a model for
@@ -84,7 +83,8 @@ writing one. In v6:
 - Use `createFSM` from `xstate/fsm` for a flat machine with no hierarchy,
   parallel regions or actors.
 - Give every state a way out (retry, cancel, reset) or mark it
-  `type: 'final'`.
+  `type: 'final'`. `createFSM` has no final states and rejects `type`: leave a
+  state that ends the flow without transitions.
 
 After every write or edit of a file that defines a machine, check it. The
 Stately plugin's after-edit hook does this automatically in Claude Code,
@@ -109,7 +109,7 @@ transitions are functions, because their conditions and context updates are
 not read statically; cover those requirements with a test that sends the
 events and asserts the state. Fix each reported problem before moving on;
 a finding the user wants kept (a deliberate terminal state) becomes
-`type: 'final'`, not an ignored warning. Report the last check's outcome with
+`type: 'final'` (except in `createFSM`), not an ignored warning. Report the last check's outcome with
 the change. In hosts without a shell, call `check_machine` with the machine
 config and rules instead.
 
@@ -270,8 +270,10 @@ add an autoplay loop, execute external actors, or wait for timers. Report replay
 diagnostics and the selected step. Ignored events count as steps, but do not prove
 the intended transition occurred.
 
-See [session presentation](https://github.com/statelyai/viz/blob/main/docs/editor/session-presentation.md#ask-for-highlights-or-simulation)
-for concrete MCP calls and the highlight/simulation distinction.
+For example, highlight a path on a saved model with
+`open_stately_editor({ machineId, session: { highlights: [{ kind: "scenario", scenario: { events: [{ type: "SUBMIT" }] } }] } })`,
+or play it with
+`open_stately_editor({ machineId, session: { simulation: { events: [{ type: "SUBMIT" }] } } })`.
 
 ## Check invariants
 
@@ -410,7 +412,7 @@ re-trace it from its cited lines.
    holds in the model with those conditions unconfirmed. Link the native view
    and local report, and give a reproduction command with a new `--out`. The
    saved native view is the primary output for native and TLA+ runs alike.
-   Render `chart.mmd` or an SVG with
+   Only TLA+ runs write a `chart.mmd`. Render it to SVG with
    `sh SKILL_DIR/scripts/stately-check render RUN_DIR/chart.mmd` only when the
    user asks for it ([render.md](references/render.md)).
 7. Report every lead in the ledger as a checker finding (rule and trace), a
