@@ -2486,6 +2486,132 @@ function uniqueItemsPipeSchema(value, bindings, imports, requireObject) {
   if (schema === false) return false;
   return { ...schema, uniqueItems: true };
 }
+var ZOD_CHECKS_ONLY = /* @__PURE__ */ new Set([
+  "brand",
+  "check",
+  "endsWith",
+  "finite",
+  "includes",
+  "lowercase",
+  "normalize",
+  "readonly",
+  "refine",
+  "safe",
+  "startsWith",
+  "superRefine",
+  "toLowerCase",
+  "toUpperCase",
+  "trim",
+  "uppercase"
+]);
+var ZOD_FORMATS = {
+  int: { type: "integer" },
+  email: { type: "string", format: "email" },
+  url: { type: "string", format: "uri" },
+  uuid: { type: "string", format: "uuid" }
+};
+var nullableSchema = (schema) => {
+  if (typeof schema === "object" && schema.anyOf?.some((item) => isRecordValue(item) && item.type === "null"))
+    return schema;
+  return {
+    anyOf: [
+      ...typeof schema === "object" && Object.keys(schema).length === 1 && schema.anyOf ? schema.anyOf : [schema],
+      { type: "null" }
+    ]
+  };
+};
+function combineDivisors(left, right) {
+  if (left === right) return left;
+  if (!Number.isSafeInteger(left) || !Number.isSafeInteger(right)) return;
+  let [divisor, rest] = [left, right];
+  while (rest) [divisor, rest] = [rest, divisor % rest];
+  const combined = left / divisor * right;
+  return Number.isSafeInteger(combined) ? combined : void 0;
+}
+function zodCheckSchema(schema, name, args) {
+  const [first] = args;
+  const argument = first && unwrapExpression2(first);
+  const number = argument && jsonLiteralExpressionToValue(argument);
+  const plain = !args.length || typeof number === "string";
+  if (schema.type === "string") {
+    const format = ZOD_FORMATS[name];
+    if (format?.type === "string" && plain) return { ...schema, ...format };
+    if (name === "datetime") {
+      return !args.length || isRecordValue(number) && number.offset === true ? { ...schema, format: "date-time" } : schema;
+    }
+    if (name === "nonempty")
+      return { ...schema, minLength: Math.max(schema.minLength ?? 0, 1) };
+    if (typeof number === "number" && number >= 0) {
+      if (name === "min")
+        return { ...schema, minLength: Math.max(schema.minLength ?? 0, number) };
+      if (name === "max")
+        return {
+          ...schema,
+          maxLength: Math.min(schema.maxLength ?? Infinity, number)
+        };
+      if (name === "length")
+        return { ...schema, minLength: number, maxLength: number };
+    }
+    if (name === "regex" && argument && schema.pattern === void 0) {
+      if (import_typescript3.default.isRegularExpressionLiteral(argument)) {
+        const end = argument.text.lastIndexOf("/");
+        return end === argument.text.length - 1 ? { ...schema, pattern: argument.text.slice(1, end) } : schema;
+      }
+      const pattern = import_typescript3.default.isNewExpression(argument) && import_typescript3.default.isIdentifier(argument.expression) && argument.expression.text === "RegExp" && argument.arguments?.length === 1 ? jsonLiteralExpressionToValue(argument.arguments[0]) : void 0;
+      return typeof pattern === "string" ? { ...schema, pattern } : schema;
+    }
+    return;
+  }
+  if (schema.type === "number" || schema.type === "integer") {
+    if (name === "int" && plain) return { ...schema, type: "integer" };
+    const lower = (key, bound) => ({
+      ...schema,
+      [key]: Math.max(schema[key] ?? -Infinity, bound)
+    });
+    const upper = (key, bound) => ({
+      ...schema,
+      [key]: Math.min(schema[key] ?? Infinity, bound)
+    });
+    if (plain) {
+      if (name === "positive") return lower("exclusiveMinimum", 0);
+      if (name === "nonnegative") return lower("minimum", 0);
+      if (name === "negative") return upper("exclusiveMaximum", 0);
+      if (name === "nonpositive") return upper("maximum", 0);
+    }
+    if (typeof number === "number") {
+      if (name === "min" || name === "gte") return lower("minimum", number);
+      if (name === "max" || name === "lte") return upper("maximum", number);
+      if (name === "gt") return lower("exclusiveMinimum", number);
+      if (name === "lt") return upper("exclusiveMaximum", number);
+      if ((name === "multipleOf" || name === "step") && number > 0) {
+        const multipleOf = combineDivisors(schema.multipleOf ?? number, number);
+        return multipleOf === void 0 ? void 0 : { ...schema, multipleOf };
+      }
+    }
+    return;
+  }
+  if (schema.type === "array" && name === "nonempty")
+    return { ...schema, minItems: Math.max(schema.minItems ?? 0, 1) };
+}
+function zodCallName(node) {
+  const value = unwrapExpression2(node);
+  return import_typescript3.default.isCallExpression(value) && import_typescript3.default.isPropertyAccessExpression(value.expression) ? value.expression.name.text : void 0;
+}
+function isOptionalZodField(node) {
+  return schemaChainIncludes(node, "optional") || schemaChainIncludes(node, "nullish");
+}
+function withoutOptionalCall(node) {
+  const value = unwrapExpression2(node);
+  if (zodCallName(value) !== "optional") return value;
+  const call = value;
+  return call.arguments.length === 1 ? unwrapExpression2(call.arguments[0]) : unwrapExpression2(call.expression.expression);
+}
+function isZodExpression(node, imports) {
+  let current = unwrapExpression2(node);
+  while (import_typescript3.default.isCallExpression(current) && import_typescript3.default.isPropertyAccessExpression(current.expression))
+    current = unwrapExpression2(current.expression.expression);
+  return import_typescript3.default.isIdentifier(current) && current !== node && zodImportReceiver(current, imports);
+}
 function schemaExpressionToValue(node, bindings, imports, requireObject = false, generatedSchemaHint) {
   const typed = typesCallSchema(node, bindings, imports);
   if (typed !== null) {
@@ -2533,9 +2659,31 @@ function schemaExpressionToValue(node, bindings, imports, requireObject = false,
       imports,
       requireObject
     );
-    if (schema === null || typeof schema === "boolean") return null;
-    if (value.arguments.length === 0 && name.text === "email" && schema.type === "string")
-      return { ...schema, format: "email" };
+    if (schema === null) return null;
+    if (name.text === "optional" && !value.arguments.length) return schema;
+    if (ZOD_CHECKS_ONLY.has(name.text)) return schema;
+    if (["nullable", "nullish"].includes(name.text) && !value.arguments.length)
+      return requireObject ? null : nullableSchema(schema);
+    if (name.text === "array" && !value.arguments.length)
+      return requireObject ? null : { type: "array", items: schema };
+    if (typeof schema === "boolean") return null;
+    if (name.text === "describe" && value.arguments.length === 1) {
+      const description = jsonLiteralExpressionToValue(
+        unwrapExpression2(value.arguments[0])
+      );
+      return typeof description === "string" ? { ...schema, description } : schema;
+    }
+    if (name.text === "catchall" && value.arguments.length === 1 && schema.type === "object") {
+      const rest = schemaExpressionToValue(value.arguments[0], bindings, imports);
+      if (rest === null) return null;
+      return Object.keys(schema.properties ?? {}).length ? {
+        ...schema,
+        additionalProperties: rest,
+        "x-zod-unknownKeys": void 0
+      } : { type: "object", additionalProperties: rest };
+    }
+    const checked = zodCheckSchema(schema, name.text, value.arguments);
+    if (checked !== void 0) return checked;
     if (value.arguments.length === 0 && schema.type === "object") {
       if (name.text === "strict")
         return {
@@ -2651,6 +2799,19 @@ function schemaExpressionToValue(node, bindings, imports, requireObject = false,
     if (left === null || right === null) return null;
     return { allOf: [left, right] };
   }
+  if (name.text === "nullable" && value.arguments.length === 1) {
+    if (requireObject) return null;
+    const inner = schemaExpressionToValue(value.arguments[0], bindings, imports);
+    return inner === null ? null : nullableSchema(inner);
+  }
+  if (Object.hasOwn(ZOD_FORMATS, name.text) && value.arguments.length === 0) {
+    return requireObject ? null : { ...ZOD_FORMATS[name.text] };
+  }
+  if (name.text === "record" && value.arguments.length === 2) {
+    const key = schemaExpressionToValue(value.arguments[0], bindings, imports);
+    const values = schemaExpressionToValue(value.arguments[1], bindings, imports);
+    return isRecordValue(key) && values !== null && Object.keys(key).length === 1 && key.type === "string" ? { type: "object", additionalProperties: values } : null;
+  }
   if (name.text === "array" && value.arguments.length === 1 && !requireObject) {
     const items = schemaExpressionToValue(
       value.arguments[0],
@@ -2669,13 +2830,15 @@ function schemaExpressionToValue(node, bindings, imports, requireObject = false,
     if (!import_typescript3.default.isPropertyAssignment(property)) return null;
     const key = propName(property.name);
     const initializer = unwrapExpression2(property.initializer);
-    const outerOptional = import_typescript3.default.isCallExpression(initializer) && import_typescript3.default.isPropertyAccessExpression(initializer.expression) && initializer.expression.name.text === "optional" && initializer.arguments.length === 0;
-    const schema = schemaExpressionToValue(
-      outerOptional && import_typescript3.default.isCallExpression(initializer) && import_typescript3.default.isPropertyAccessExpression(initializer.expression) ? initializer.expression.expression : initializer,
+    const outerOptional = isOptionalZodField(initializer);
+    const parsed = schemaExpressionToValue(
+      withoutOptionalCall(initializer),
       bindings,
       imports
     );
-    if (key === null || schema === null) return null;
+    if (key === null) return null;
+    const schema = parsed ?? (isZodExpression(initializer, imports) ? true : null);
+    if (schema === null) return null;
     if (isPrototypeAssignment(property)) continue;
     setOwnProperty(properties, key, schema);
     if (!outerOptional && !schemaChainIncludes(initializer, "default")) {
@@ -2756,12 +2919,21 @@ function schemasObjectToValue(node, bindings, imports) {
       if (typesCallSchema(property.initializer, bindings, imports) === null) {
         const properties = schema.properties ?? {};
         const required = new Set(schema.required ?? []);
-        const hasUnsupportedOptionalProperty = Object.entries(properties).some(
-          ([key2, propertySchema]) => propertySchema !== false && !required.has(key2) && !(typeof propertySchema === "object" && propertySchema !== null && propertySchema.default !== void 0)
+        if (schema["x-zod-unknownKeys"] !== "strip") continue;
+        setOwnProperty(
+          result,
+          key,
+          Object.fromEntries(
+            Object.entries(properties).map(([key2, propertySchema]) => [
+              key2,
+              propertySchema === false || required.has(key2) || isRecordValue(propertySchema) && propertySchema.default !== void 0 ? propertySchema : (
+                // Only an unknown field may be missing at runtime.
+                true
+              )
+            ])
+          )
         );
-        if (schema["x-zod-unknownKeys"] !== "strip" || hasUnsupportedOptionalProperty) {
-          continue;
-        }
+        continue;
       }
       setOwnProperty(result, key, schema.properties ?? {});
     } else {
@@ -3431,7 +3603,7 @@ function enqueueAction(inputExpression, enqName, bindings) {
   }
   return {
     type: "xstate.expr",
-    params: { code: expression.getText(), lang: "ts" }
+    params: { code: resolvedExpressionText(expression, bindings), lang: "ts" }
   };
 }
 function generatedContextUpdate(statement, bindings) {
@@ -3459,6 +3631,21 @@ function generatedContextUpdate(statement, bindings) {
     Object.assign(updates, value);
   }
   return updates;
+}
+function readsUpdatedContext(block, updates) {
+  const [first, ...rest] = block.statements;
+  if (!first || !import_typescript3.default.isVariableStatement(first) || first.declarationList.declarations[0]?.initializer?.getText() !== "nextContext")
+    return false;
+  const reads = (node) => {
+    if (import_typescript3.default.isIdentifier(node) && node.text === "context") {
+      const { parent } = node;
+      if (import_typescript3.default.isPropertyAccessExpression(parent))
+        return parent.expression !== node ? false : parent.name.text in updates;
+      return !(import_typescript3.default.isPropertyAssignment(parent) && parent.name === node);
+    }
+    return Boolean(import_typescript3.default.forEachChild(node, (child) => reads(child) || void 0));
+  };
+  return rest.some(reads);
 }
 function statementBranches(statements, bindings, enqName, prefixes = [{ conds: [], actions: [] }], analysis) {
   let open = prefixes;
@@ -3495,6 +3682,10 @@ function statementBranches(statements, bindings, enqName, prefixes = [{ conds: [
         continue;
       }
       if (import_typescript3.default.isBlock(statement)) {
+        if (prefix.contextUpdates && readsUpdatedContext(statement, prefix.contextUpdates)) {
+          nextOpen.push({ ...prefix, unknown: true });
+          continue;
+        }
         const nestedBranches = statementBranches(
           statement.statements,
           scopedBindings,
@@ -5573,6 +5764,21 @@ function normalizeFunctionAction(fn, bindings) {
   return inlineAction(fn);
 }
 var isRecordValue = (value) => !!value && typeof value === "object" && !Array.isArray(value);
+function methodFunctionExpression(method) {
+  const source = method.getSourceFile();
+  const prefix = method.modifiers?.some(
+    (modifier) => modifier.kind === import_typescript3.default.SyntaxKind.AsyncKeyword
+  ) ? "async " : "";
+  const text = `(${prefix}function${method.asteriskToken ? "*" : ""} ${source.text.slice(method.name.end, method.end)})`;
+  const [statement] = import_typescript3.default.createSourceFile(
+    source.fileName,
+    text,
+    import_typescript3.default.ScriptTarget.Latest,
+    true,
+    import_typescript3.default.ScriptKind.TS
+  ).statements;
+  return statement.expression.expression;
+}
 function objectLiteralToValue(node, bindings, context, depth, overrides = /* @__PURE__ */ new Map()) {
   const result = {};
   for (const property of node.properties) {
@@ -5604,6 +5810,14 @@ function objectLiteralToValue(node, bindings, context, depth, overrides = /* @__
             childContext2.eventlessValue
           )
         );
+      } else if (key2 && childContext2) {
+        const value = expressionToValue(
+          methodFunctionExpression(property),
+          bindings,
+          childContext2,
+          depth + 1
+        );
+        if (value !== void 0) setOwnProperty(result, key2, value);
       }
       continue;
     }
@@ -6933,6 +7147,7 @@ function collectXStateSourceDiagnostics(source, config, machineIndex = 0) {
   const file = sourceFile(source);
   const sourceBindings = collectBindings(file);
   const typeBindings = collectSchemaTypeBindings(file);
+  const imports = collectSourceImports(file);
   let nextMachineIndex = 0;
   function visitSource(node) {
     if (import_typescript3.default.isCallExpression(node) && isCreateMachineCall(node) && nextMachineIndex++ === machineIndex) {
@@ -6975,6 +7190,20 @@ function collectXStateSourceDiagnostics(source, config, machineIndex = 0) {
       add(
         "opaque_implementation",
         `The implementation reference \`${node.name.text}\` depends on an external binding; original source was preserved.`,
+        node.getText(),
+        node
+      );
+    }
+    if (import_typescript3.default.isPropertyAssignment(node) && import_typescript3.default.isCallExpression(node.parent.parent) && ["object", "looseObject", "strictObject"].includes(
+      zodCallName(node.parent.parent) ?? ""
+    ) && isZodExpression(node.parent.parent, imports) && schemaExpressionToValue(
+      withoutOptionalCall(node.initializer),
+      typeBindings,
+      imports
+    ) === null) {
+      add(
+        "unsupported_schema",
+        `The type of \`${node.name.getText()}\` could not be read from its Zod schema, so it is imported as unknown.`,
         node.getText(),
         node
       );
