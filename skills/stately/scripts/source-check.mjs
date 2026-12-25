@@ -382,6 +382,15 @@ export async function checkSourceFile(file, { cwd = process.cwd(), offline = fal
               severity: 'info',
               message: `No event leaves state "${finding.state}". createFSM has no final states, so this is right if the flow ends there; otherwise add the missing transition (retry, cancel, reset).`,
             });
+      for (const finding of structural.findings) {
+        if (finding.kind !== 'dead-end' || finding.severity !== 'error') continue;
+        const actor = longLivedActor(config, finding.state, text);
+        if (actor)
+          Object.assign(finding, {
+            severity: 'info',
+            message: `No event leaves state "${finding.state}", where "${actor}" keeps running. That is right if it should run until the machine is stopped; otherwise add the missing transition.`,
+          });
+      }
       machine.findings.push(
         ...structural.findings.filter(
           (finding) =>
@@ -432,13 +441,37 @@ export async function checkSourceFile(file, { cwd = process.cwd(), offline = fal
   return report;
 }
 
+/**
+ * The first invoked actor that keeps a dead-end state busy until the machine
+ * stops: a callback, observable or transition actor, which has no result to
+ * wait for. `label` is the finding's state, such as `a.b` or `a.b + c`.
+ */
+function longLivedActor(config, label, text) {
+  const escape = (name) => name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  for (const path of String(label).split(' + ')) {
+    let node = config;
+    const active = [node];
+    for (const key of path.split('.')) active.push((node = node?.states?.[key]));
+    for (const invoke of active.flatMap((state) => state?.invoke ?? [])) {
+      const src = typeof invoke === 'string' ? invoke : invoke?.src;
+      if (
+        typeof src === 'string' &&
+        new RegExp(`(?<![\\w$])['"]?${escape(src)}['"]?\\s*[:=]\\s*(?:\\w+\\.)?from(?:Callback|Observable|EventObservable|Transition)\\b`).test(text)
+      )
+        return src;
+    }
+  }
+  return undefined;
+}
+
 /** Compact text for a coding agent: problems first, one line each. */
 export function formatSourceReport(reports) {
   const lines = [];
   for (const report of reports) {
     if (report.skipped) continue;
     const names = report.machines.map((machine) => machine.id).join(', ') || 'no statically readable machine';
-    lines.push(`Stately check of ${report.file} (${names}): ${report.problems ? `${report.problems} problem${report.problems === 1 ? '' : 's'}` : 'no problems found'}.`);
+    const partly = [...report.findings, ...report.machines.flatMap((machine) => machine.findings)].some((finding) => finding.kind.endsWith('not-checked'));
+    lines.push(`Stately check of ${report.file} (${names}): ${report.problems ? `${report.problems} problem${report.problems === 1 ? '' : 's'}` : partly ? 'no problems found in the parts that were checked' : 'no problems found'}.`);
     for (const finding of report.findings) lines.push(`- ${finding.message}`);
     for (const machine of report.machines)
       for (const finding of machine.findings)

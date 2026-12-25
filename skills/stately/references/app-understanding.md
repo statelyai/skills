@@ -74,8 +74,8 @@ The coding host reads source. Stately stores and displays the resulting estimate
    `save_stately_models` with `featuresMode: "merge"` to send changed features by
    stable name and preserve unrelated entries on the target machines. Omit
    `features` when the inventory did not change. Send `expectedRevision` for
-   existing machines. The default `replace` mode requires the complete retained
-   inventory; never use a scoped read as replacement input. On older deployments
+   existing machines. `replace` mode, the default before `@statelyai/mcp`
+   0.45, requires the complete retained inventory; never use a scoped read as replacement input. On older deployments
    without merge/query/revision options, read the affected machine's full
    inventory before a replacement and preserve all its entries, or report the
    scoped update as pending. Preserve human-authored prose and confirmed or
