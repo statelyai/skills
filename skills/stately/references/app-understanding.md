@@ -19,10 +19,12 @@ The coding host reads source. Stately stores and displays the resulting estimate
    settings and preferences, configuration options and environment variables,
    keyboard shortcuts and gestures, themes and localization, integrations,
    import and export, and CLI or API commands.
-3. Save the complete inventory with `save_stately_models` before any flow work.
+3. Save one core task first with `save_stately_models`. Include the feature,
+   story, requirement and a success scenario. Check the response, then save
+   the remaining inventory in batches before any flow work.
    Omit `machines` to save features alone; they go to the project's one
    feature spec, where each feature keeps the id it gets on first save. Save
-   more than 100 features in batches with `featuresMode: "merge"`. Honor
+   up to 100 features per batch with `featuresMode: "merge"`. Honor
    project links and retain the returned IDs. If the tool is absent, keep the
    inventory as an artifact and report saving as pending. Never call missing
    tools or invent links.
@@ -69,7 +71,10 @@ running on this machine.
 - Keep the feature name short. Start the summary with what someone can do.
   Name the role when the evidence supports it. Otherwise use "You can".
   Explain unfamiliar terms, timing and effects in a short second paragraph.
-  Put navigation steps in `entryPoints`.
+  Give each entry point a label and location, such as
+  `{label: "Receipt", location: "Orders > select an order > Download receipt"}`.
+  Check the visible labels and final action. Group equivalent options under
+  the same feature. Separate options that change the steps, access or result.
 - Give each story one goal. Write a title that makes sense in a collapsed
   list, such as "A shopper can track a delivery". Use the same role in
   `asA`. Explain the person's intent and motivation in `iWant` and `soThat`.
