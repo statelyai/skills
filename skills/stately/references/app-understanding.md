@@ -30,7 +30,15 @@ The coding host reads source. Stately stores and displays the resulting estimate
    and save them with `featuresMode: "merge"`, passing the features they map.
    For a first-time-user journey backed by tests, docs and the running app,
    continue with [evidence-angles.md](evidence-angles.md).
-5. Return the project Features URL, scope and gaps. The user reviews the inventory
+5. For a repository project with the app running, show the features: write a
+   walkthrough for each feature that has a screen and save them with the
+   `walkthroughs` input. Find names with `statelyai spec screen <path>`, which
+   prints the screen as text; never read screenshots. Then run
+   `statelyai spec visuals` and fix every step it rejects. Two to four steps per
+   feature: where it starts, the action that matters, and the result, with the
+   result named in the last step's `point`. A step with nothing to do needs a
+   `point` too, so that the reader sees where to look.
+6. Return the project Features URL, scope and gaps. The user reviews the inventory
    and chooses **Review changes → Save review baseline** before future updates.
 
 ## Prove a flow against the running app
