@@ -950,6 +950,32 @@ function jsonSchemaToZodWithPurpose(schema, purpose, includePatternProperties = 
   }
   return result;
 }
+function zodCompositionSiblings(schema) {
+  const siblings = getCompositionSiblings(schema);
+  if (siblings) return siblings;
+  if (schema.type !== void 0 || Object.keys(schema.patternProperties ?? {}).length > 0) {
+    return void 0;
+  }
+  const prefixItems = schema.prefixItems;
+  if (!Array.isArray(prefixItems) && !Array.isArray(schema.items)) {
+    return void 0;
+  }
+  const arraySiblings = { ...schema };
+  for (const key of [
+    "oneOf",
+    "anyOf",
+    "allOf",
+    "not",
+    "default",
+    "uniqueItems",
+    "title",
+    "description",
+    "patternProperties"
+  ]) {
+    delete arraySiblings[key];
+  }
+  return arraySiblings;
+}
 function schemaToZodWithoutDefault(schema, purpose, includePatternProperties = true) {
   if (includePatternProperties && Object.keys(schema.patternProperties ?? {}).length > 0) {
     return patternPropertiesPipelineToZod(
@@ -980,7 +1006,7 @@ function schemaToZodWithoutDefault(schema, purpose, includePatternProperties = t
     );
   }
   if (compositions.length > 0) {
-    const siblings = getCompositionSiblings(schema);
+    const siblings = zodCompositionSiblings(schema);
     if (siblings) {
       compositions.unshift(schemaToZodWithoutDefault(siblings, purpose));
     }
@@ -1004,27 +1030,40 @@ function schemaToZodWithoutDefault(schema, purpose, includePatternProperties = t
       false
     );
   }
+  const prefixItems = schema.prefixItems;
   if (schema.type === "array") {
     const items = schema.items;
-    let result;
-    if (Array.isArray(items)) {
-      const positionalItems = items.map((item, index) => {
-        const optional = purpose === "validation" ? index >= (schema.minItems ?? 0) : typeof schema.minItems === "number" && index >= schema.minItems && !definitionHasDefault(item);
-        return raw(
-          `${definitionToZod(item, purpose)}${optional ? ".optional()" : ""}`
-        );
-      });
-      result = `z.tuple(${serializeJS(positionalItems)})`;
-      const hasRest = schema.additionalItems === true || typeof schema.additionalItems === "object" && schema.additionalItems !== null || purpose === "validation" && schema.additionalItems === void 0;
-      if (schema.additionalItems === true) {
-        result += ".rest(z.unknown())";
-      } else if (hasRest) {
-        result += `.rest(${definitionToZod(schema.additionalItems, purpose)})`;
-      }
-      return applyTupleLengthConstraints(result, schema, items.length, hasRest);
+    if (Array.isArray(prefixItems)) {
+      return tupleToZod(
+        prefixItems,
+        Array.isArray(items) ? void 0 : items,
+        schema,
+        purpose
+      );
     }
-    result = `z.array(${definitionToZod(items, purpose)})`;
+    if (Array.isArray(items)) {
+      return tupleToZod(items, schema.additionalItems, schema, purpose);
+    }
+    const result = `z.array(${definitionToZod(items, purpose)})`;
     return applyArrayConstraints(result, schema);
+  }
+  if (schema.type === void 0 && (Array.isArray(prefixItems) || Array.isArray(schema.items))) {
+    const arraySchema = schemaToZodWithoutDefault(
+      withoutObjectApplicators({ ...schema, type: "array" }),
+      purpose,
+      includePatternProperties
+    );
+    if (hasSameInstanceObjectApplicators(schema)) {
+      return arrayOrObjectOrScalarToZod(
+        arraySchema,
+        schemaToZodWithoutDefault(
+          withoutArrayApplicators({ ...schema, type: "object" }),
+          purpose,
+          includePatternProperties
+        )
+      );
+    }
+    return arrayOrNonArrayToZod(arraySchema);
   }
   if (schema.type === "object") {
     return objectToZod(schema, purpose);
@@ -1070,6 +1109,22 @@ function objectToZod(schema, purpose) {
     result += `.catchall(${definitionToZod(schema.additionalProperties, purpose)})`;
   }
   return result;
+}
+function scalarToZod() {
+  return `z.custom((value) => value === null || typeof value !== 'object')`;
+}
+function nonArrayToZod() {
+  return `z.custom((value) => !Array.isArray(value))`;
+}
+function arrayOrNonArrayToZod(arraySchema) {
+  return `z.union(${serializeJS([raw(arraySchema), raw(nonArrayToZod())])})`;
+}
+function arrayOrObjectOrScalarToZod(arraySchema, objectSchema) {
+  return `z.union(${serializeJS([
+    raw(arraySchema),
+    raw(objectSchema),
+    raw(scalarToZod())
+  ])})`;
 }
 function objectGuardToZod() {
   return `z.custom((value) =>
@@ -1197,6 +1252,38 @@ function withoutObjectApplicators(definition) {
     if (Array.isArray(value)) {
       result[key] = value.map(
         (item) => withoutObjectApplicators(item)
+      );
+    }
+  }
+  return result;
+}
+function withoutArrayApplicators(definition) {
+  if (typeof definition !== "object" || definition === null) return definition;
+  const result = { ...definition };
+  for (const key of [
+    "items",
+    "additionalItems",
+    "prefixItems",
+    "contains",
+    "minContains",
+    "maxContains",
+    "minItems",
+    "maxItems",
+    "uniqueItems"
+  ]) {
+    delete result[key];
+  }
+  for (const key of ["not", "if", "then", "else"]) {
+    const value = result[key];
+    if (typeof value === "object" && value !== null) {
+      result[key] = withoutArrayApplicators(value);
+    }
+  }
+  for (const key of ["allOf", "anyOf", "oneOf"]) {
+    const value = result[key];
+    if (Array.isArray(value)) {
+      result[key] = value.map(
+        (item) => withoutArrayApplicators(item)
       );
     }
   }
@@ -1554,6 +1641,22 @@ function applyNotConstraint(result, schema) {
 function applyUniqueItemsConstraint(result, schema) {
   if (!schema.uniqueItems) return result;
   return `z.unknown()${uniqueItemsRefinement}.pipe(${result})`;
+}
+function tupleToZod(items, restDefinition, schema, purpose) {
+  const positionalItems = items.map((item, index) => {
+    const optional = index >= (schema.minItems ?? 0) && (purpose === "validation" || !definitionHasDefault(item));
+    return raw(
+      `${definitionToZod(item, purpose)}${optional ? ".optional()" : ""}`
+    );
+  });
+  let result = `z.tuple(${serializeJS(positionalItems)})`;
+  const hasRest = restDefinition !== false;
+  if (restDefinition === true || restDefinition === void 0) {
+    result += ".rest(z.unknown())";
+  } else if (typeof restDefinition === "object" && restDefinition !== null) {
+    result += `.rest(${definitionToZod(restDefinition, purpose)})`;
+  }
+  return applyTupleLengthConstraints(result, schema, items.length, hasRest);
 }
 function applyTupleLengthConstraints(result, schema, positionalCount, hasRest) {
   const constraints = [];
@@ -2634,6 +2737,64 @@ function isZodExpression(node, imports) {
     current = unwrapExpression2(current.expression.expression);
   return import_typescript3.default.isIdentifier(current) && current !== node && zodImportReceiver(current, imports);
 }
+function zodArrayLengthCheckBounds(node, imports) {
+  const bounds = {};
+  let current = unwrapExpression2(node);
+  while (import_typescript3.default.isCallExpression(current) && import_typescript3.default.isPropertyAccessExpression(current.expression)) {
+    if (current.expression.name.text === "check") {
+      for (const argument of current.arguments) {
+        const check = unwrapExpression2(argument);
+        if (import_typescript3.default.isCallExpression(check) && import_typescript3.default.isPropertyAccessExpression(check.expression) && import_typescript3.default.isIdentifier(check.expression.expression) && zodImportReceiver(check.expression.expression, imports) && check.arguments.length === 1) {
+          const bound = jsonLiteralExpressionToValue(
+            unwrapExpression2(check.arguments[0])
+          );
+          if (typeof bound === "number" && Number.isInteger(bound) && bound >= 0) {
+            if (check.expression.name.text === "minLength") {
+              bounds.minItems = Math.max(bounds.minItems ?? 0, bound);
+            }
+            if (check.expression.name.text === "maxLength") {
+              bounds.maxItems = Math.min(bounds.maxItems ?? Infinity, bound);
+            }
+          }
+        }
+      }
+    }
+    current = unwrapExpression2(current.expression.expression);
+  }
+  return bounds;
+}
+function tupleLengthPipeSchema(value, bindings, imports, requireObject) {
+  if (value.arguments.length !== 1) return null;
+  const receiver = unwrapExpression2(
+    value.expression.expression
+  );
+  const input = schemaExpressionToValue(receiver, bindings, imports);
+  const output = schemaExpressionToValue(
+    value.arguments[0],
+    bindings,
+    imports,
+    requireObject
+  );
+  if (input === null || typeof input === "boolean" || output === null || typeof output === "boolean" || input.type !== "array" || input.items !== true || output.type !== "array" || !Array.isArray(output.items)) {
+    return null;
+  }
+  const bounds = zodArrayLengthCheckBounds(receiver, imports);
+  const minItems = Math.max(
+    input.minItems ?? 0,
+    bounds.minItems ?? 0,
+    output.minItems ?? 0
+  );
+  const maxItems = Math.min(
+    input.maxItems ?? Infinity,
+    bounds.maxItems ?? Infinity,
+    output.maxItems ?? Infinity
+  );
+  return {
+    ...output,
+    ...minItems > 0 ? { minItems } : {},
+    ...Number.isFinite(maxItems) ? { maxItems } : {}
+  };
+}
 function schemaExpressionToValue(node, bindings, imports, requireObject = false, generatedSchemaHint) {
   const typed = typesCallSchema(node, bindings, imports);
   if (typed !== null) {
@@ -2674,6 +2835,13 @@ function schemaExpressionToValue(node, bindings, imports, requireObject = false,
         requireObject
       );
       if (uniqueItemsSchema !== null) return uniqueItemsSchema;
+      const tupleSchema = tupleLengthPipeSchema(
+        value,
+        bindings,
+        imports,
+        requireObject
+      );
+      if (tupleSchema !== null) return tupleSchema;
     }
     const schema = schemaExpressionToValue(
       receiver,
@@ -2689,6 +2857,12 @@ function schemaExpressionToValue(node, bindings, imports, requireObject = false,
     if (name.text === "array" && !value.arguments.length)
       return requireObject ? null : { type: "array", items: schema };
     if (typeof schema === "boolean") return null;
+    if (name.text === "rest" && value.arguments.length === 1 && schema.type === "array" && (Array.isArray(schema.items) || schema.items === void 0 && schema.maxItems === 0)) {
+      const rest = schemaExpressionToValue(value.arguments[0], bindings, imports);
+      if (rest === null) return null;
+      if (!Array.isArray(schema.items)) return { type: "array", items: rest };
+      return { ...schema, additionalItems: rest };
+    }
     if (name.text === "describe" && value.arguments.length === 1) {
       const description = jsonLiteralExpressionToValue(
         unwrapExpression2(value.arguments[0])
@@ -2833,6 +3007,26 @@ function schemaExpressionToValue(node, bindings, imports, requireObject = false,
     const key = schemaExpressionToValue(value.arguments[0], bindings, imports);
     const values = schemaExpressionToValue(value.arguments[1], bindings, imports);
     return isRecordValue(key) && values !== null && Object.keys(key).length === 1 && key.type === "string" ? { type: "object", additionalProperties: values } : null;
+  }
+  if (name.text === "tuple" && value.arguments.length === 1 && !requireObject) {
+    const itemsExpression = unwrapExpression2(value.arguments[0]);
+    if (!import_typescript3.default.isArrayLiteralExpression(itemsExpression)) return null;
+    const items = [];
+    let minItems = 0;
+    for (const [index, element] of itemsExpression.elements.entries()) {
+      const item = schemaExpressionToValue(element, bindings, imports);
+      if (item === null) return null;
+      items.push(item);
+      const acceptsMissing = isOptionalZodField(element) || schemaChainIncludes(element, "default");
+      if (!acceptsMissing) minItems = Math.max(minItems, index + 1);
+    }
+    if (items.length === 0) return { type: "array", maxItems: 0 };
+    return {
+      type: "array",
+      items,
+      additionalItems: false,
+      ...minItems > 0 ? { minItems } : {}
+    };
   }
   if (name.text === "array" && value.arguments.length === 1 && !requireObject) {
     const items = schemaExpressionToValue(
