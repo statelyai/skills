@@ -1071,6 +1071,11 @@ function objectToZod(schema, purpose) {
   }
   return result;
 }
+function objectGuardToZod() {
+  return `z.custom((value) =>
+  value !== null && typeof value === 'object' && !Array.isArray(value)
+)`;
+}
 function nonObjectToZod() {
   return `z.custom((value) =>
   value === null || typeof value !== 'object' || Array.isArray(value)
@@ -1202,7 +1207,7 @@ function applicatorDefinitionToZod(definition, purpose) {
   if (typeof definition === "object" && definition !== null && definition.type === void 0 && hasSameInstanceObjectApplicators(definition)) {
     const nonObjectDefinition = withoutObjectApplicators(definition);
     return objectOrNonObjectToZod(
-      result,
+      `${objectGuardToZod()}.pipe(${result})`,
       `${nonObjectToZod()}.pipe(${definitionToZod(nonObjectDefinition, purpose)})`
     );
   }
@@ -1289,19 +1294,27 @@ ${additionalSchemaDeclaration}  // @ts-expect-error dynamically typed JSON value
       !Array.isArray(inputValue);
     const keys = Object.keys(baseValue);
     for (const outputKey of Object.keys(outputValue)) {
-      if (!(outputKey in baseValue)) keys.push(outputKey);
+      if (!Object.prototype.hasOwnProperty.call(baseValue, outputKey)) {
+        keys.push(outputKey);
+      }
     }
     for (const key of keys) {
-      const inputHasKey = inputIsObject && key in inputValue;
-      if (inputHasKey && !(key in outputValue)) continue;
-      const childValue =
-        key in outputValue
-          ? mergePropertyValue(
-              key in baseValue ? baseValue[key] : undefined,
-              inputHasKey ? inputValue[key] : undefined,
-              outputValue[key],
-            )
-          : baseValue[key];
+      const inputHasKey =
+        inputIsObject && Object.prototype.hasOwnProperty.call(inputValue, key);
+      const outputHasKey = Object.prototype.hasOwnProperty.call(
+        outputValue,
+        key,
+      );
+      if (inputHasKey && !outputHasKey) continue;
+      const childValue = outputHasKey
+        ? mergePropertyValue(
+            Object.prototype.hasOwnProperty.call(baseValue, key)
+              ? baseValue[key]
+              : undefined,
+            inputHasKey ? inputValue[key] : undefined,
+            outputValue[key],
+          )
+        : baseValue[key];
       Object.defineProperty(merged, key, {
         value: childValue,
         enumerable: true,
@@ -1361,7 +1374,7 @@ ${unrecognizedKeysValidation}    if (!innerValidation.success) {
     let transformed = output;
     for (const property of transformedProperties) {
       if (
-        !(property.key in transformed) ||
+        !Object.prototype.hasOwnProperty.call(transformed, property.key) ||
         Object.is(property.value, property.input)
       ) {
         continue;
@@ -1384,7 +1397,7 @@ ${unrecognizedKeysValidation}    if (!innerValidation.success) {
       });
     }
     for (const key of Object.keys(transformed)) {
-      if (key in value) continue;
+      if (Object.prototype.hasOwnProperty.call(value, key)) continue;
       const generatedInput = Object.getOwnPropertyDescriptor(
         transformed,
         key,
@@ -2342,10 +2355,10 @@ function schemaChainRootIdentifier(node) {
   return import_typescript3.default.isIdentifier(current) ? current : null;
 }
 function patternPropertiesMetadata(node) {
-  let result = null;
-  const visit = (current) => {
-    if (result) return;
-    if (import_typescript3.default.isCallExpression(current) && import_typescript3.default.isPropertyAccessExpression(current.expression) && current.expression.name.text === "meta" && current.arguments.length === 1) {
+  let current = unwrapExpression2(node);
+  while (import_typescript3.default.isCallExpression(current) && import_typescript3.default.isPropertyAccessExpression(current.expression)) {
+    const methodName = current.expression.name.text;
+    if (methodName === "meta" && current.arguments.length === 1) {
       const metadata = unwrapExpression2(current.arguments[0]);
       if (objectLiteralStringProperty(metadata, "jsonSchemaKeyword") === PATTERN_PROPERTIES_PARAMS.jsonSchemaKeyword) {
         const schemaExpression = objectLiteralProperty(metadata, "schema");
@@ -2354,15 +2367,22 @@ function patternPropertiesMetadata(node) {
           current.expression.expression
         );
         if (receiver && typeof schemaValue === "object" && schemaValue !== null && !Array.isArray(schemaValue) && typeof schemaValue.patternProperties === "object" && schemaValue.patternProperties !== null) {
-          result = { schema: schemaValue, receiver };
-          return;
+          return { schema: schemaValue, receiver };
         }
       }
+      return null;
     }
-    import_typescript3.default.forEachChild(current, visit);
-  };
-  visit(node);
-  return result;
+    if (methodName === "default" && current.arguments.length === 1) {
+      current = unwrapExpression2(current.expression.expression);
+      continue;
+    }
+    if (methodName === "pipe" && current.arguments.length === 1) {
+      current = unwrapExpression2(current.arguments[0]);
+      continue;
+    }
+    return null;
+  }
+  return null;
 }
 function generatedPatternPropertiesSchema(node, imports, requireObject) {
   const metadata = patternPropertiesMetadata(node);
