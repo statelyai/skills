@@ -399,7 +399,7 @@ function constInitializer(identifier) {
 }
 function isAssignmentTarget(node) {
   const { parent } = node;
-  if (import_typescript.default.isParenthesizedExpression(parent) || import_typescript.default.isNonNullExpression(parent) || import_typescript.default.isAsExpression(parent) || import_typescript.default.isSatisfiesExpression(parent) || import_typescript.default.isArrayLiteralExpression(parent) || import_typescript.default.isObjectLiteralExpression(parent) || import_typescript.default.isSpreadElement(parent) || import_typescript.default.isPropertyAssignment(parent) && parent.initializer === node)
+  if (import_typescript.default.isParenthesizedExpression(parent) || import_typescript.default.isNonNullExpression(parent) || import_typescript.default.isAsExpression(parent) || import_typescript.default.isSatisfiesExpression(parent) || import_typescript.default.isArrayLiteralExpression(parent) || import_typescript.default.isObjectLiteralExpression(parent) || import_typescript.default.isSpreadElement(parent) || import_typescript.default.isSpreadAssignment(parent) || import_typescript.default.isShorthandPropertyAssignment(parent) && parent.name === node || import_typescript.default.isPropertyAssignment(parent) && parent.initializer === node)
     return isAssignmentTarget(parent);
   if (import_typescript.default.isBinaryExpression(parent))
     return parent.left === node && parent.operatorToken.kind >= import_typescript.default.SyntaxKind.FirstAssignment && parent.operatorToken.kind <= import_typescript.default.SyntaxKind.LastAssignment;
@@ -1814,15 +1814,17 @@ function scopeBindsName(node, identifier) {
   if (import_typescript3.default.isCatchClause(node) && node.variableDeclaration) {
     return bindingNameContains(node.variableDeclaration.name, identifier);
   }
-  if (import_typescript3.default.isBlock(node)) {
-    return node.statements.some((statement) => {
-      if (import_typescript3.default.isVariableStatement(statement)) {
-        return statement.declarationList.declarations.some(
-          (declaration) => bindingNameContains(declaration.name, identifier)
-        );
-      }
-      return import_typescript3.default.isFunctionDeclaration(statement) && statement.name?.text === identifier;
-    });
+  function declaresName(statement) {
+    if (import_typescript3.default.isVariableStatement(statement)) {
+      return statement.declarationList.declarations.some(
+        (declaration) => bindingNameContains(declaration.name, identifier)
+      );
+    }
+    return (import_typescript3.default.isFunctionDeclaration(statement) || import_typescript3.default.isClassDeclaration(statement)) && statement.name?.text === identifier;
+  }
+  if (import_typescript3.default.isBlock(node)) return node.statements.some(declaresName);
+  if (import_typescript3.default.isCaseBlock(node)) {
+    return node.clauses.some((clause) => clause.statements.some(declaresName));
   }
   if ((import_typescript3.default.isForStatement(node) || import_typescript3.default.isForInStatement(node) || import_typescript3.default.isForOfStatement(node)) && node.initializer && import_typescript3.default.isVariableDeclarationList(node.initializer)) {
     return node.initializer.declarations.some(
@@ -4677,8 +4679,6 @@ function inlineTargetHelper(fn, bindings, object) {
       current = returned;
       continue;
     }
-    if (import_typescript3.default.isFunctionDeclaration(helper) && helper.getSourceFile() === fn.getSourceFile())
-      return;
     return inlineTargetBody(helper.body, inputName, arg, object, property);
   }
 }
