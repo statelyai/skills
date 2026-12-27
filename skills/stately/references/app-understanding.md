@@ -39,9 +39,13 @@ The coding host reads source. Stately stores and displays the resulting estimate
    `statelyai spec visuals` and fix every step it rejects. Two to four steps per
    feature: where it starts, the action that matters, and the result, with the
    result named in the last step's `point`. A step with nothing to do needs a
-   `point` too, so that the reader sees where to look.
-6. Return the project Features URL, scope and gaps. The user reviews the inventory
-   and chooses **Review changes → Save review baseline** before future updates.
+   `point` too, so that the reader sees where to look. For a feature with a
+   flow, add `flow` to the walkthrough, which plays every transition in the app
+   and turns the screens into a mockup that the flow runs. When the screen shows
+   the flow's context, such as a cart's rows and total, add `show`, so that the
+   mockup follows it.
+6. Return the project Features URL, scope and gaps. The user reads
+   through the inventory before future updates.
 
 ## Prove a flow against the running app
 
