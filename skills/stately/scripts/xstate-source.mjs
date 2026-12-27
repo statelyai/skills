@@ -568,6 +568,10 @@ var V6_ARG_BINDINGS = [
   "system"
 ];
 
+// packages/graph-tools/src/containsSchema.ts
+var CONTAINS_MESSAGE = "Array must contain the required number of matching items";
+var CONTAINS_PARAMS = { jsonSchemaKeyword: "contains" };
+
 // packages/graph-tools/src/codeExpression.ts
 function isCodeExpression(value) {
   return Boolean(
@@ -943,7 +947,9 @@ function jsonSchemaToZodWithPurpose(schema, purpose, includePatternProperties = 
     includePatternProperties
   );
   result = applyRequiredConstraint(result, schema, purpose);
+  result = applyPropertyCountConstraints(result, schema, purpose);
   result = applyUniqueItemsConstraint(result, schema);
+  result = applyContainsConstraint(result, schema);
   result = applyNotConstraint(result, schema);
   if (purpose === "runtime" && schema.default !== void 0) {
     return `${result}.default(${serializeJSONValue(schema.default)})`;
@@ -956,10 +962,7 @@ function zodCompositionSiblings(schema) {
   if (schema.type !== void 0 || Object.keys(schema.patternProperties ?? {}).length > 0) {
     return void 0;
   }
-  const prefixItems = schema.prefixItems;
-  if (!Array.isArray(prefixItems) && !Array.isArray(schema.items)) {
-    return void 0;
-  }
+  if (!isTupleSchema(schema)) return void 0;
   const arraySiblings = { ...schema };
   for (const key of [
     "oneOf",
@@ -968,6 +971,9 @@ function zodCompositionSiblings(schema) {
     "not",
     "default",
     "uniqueItems",
+    "contains",
+    "minContains",
+    "maxContains",
     "title",
     "description",
     "patternProperties"
@@ -976,7 +982,19 @@ function zodCompositionSiblings(schema) {
   }
   return arraySiblings;
 }
+function isTupleSchema(schema) {
+  return Array.isArray(schema.items) || Array.isArray(
+    schema.prefixItems
+  );
+}
 function schemaToZodWithoutDefault(schema, purpose, includePatternProperties = true) {
+  if (purpose === "validation" && schema.type === void 0 && !isBigIntSchema(schema)) {
+    const typeless = typelessValidationSchemaToZod(
+      schema,
+      includePatternProperties
+    );
+    if (typeless !== null) return typeless;
+  }
   if (includePatternProperties && Object.keys(schema.patternProperties ?? {}).length > 0) {
     return patternPropertiesPipelineToZod(
       schema,
@@ -1023,6 +1041,9 @@ function schemaToZodWithoutDefault(schema, purpose, includePatternProperties = t
     const schemaWithoutDefault = { ...schema };
     delete schemaWithoutDefault.default;
     delete schemaWithoutDefault.uniqueItems;
+    delete schemaWithoutDefault.contains;
+    delete schemaWithoutDefault.minContains;
+    delete schemaWithoutDefault.maxContains;
     delete schemaWithoutDefault.not;
     return unionToZod(
       schema.type.map((type) => ({ ...schemaWithoutDefault, type })),
@@ -1047,7 +1068,8 @@ function schemaToZodWithoutDefault(schema, purpose, includePatternProperties = t
     const result = `z.array(${definitionToZod(items, purpose)})`;
     return applyArrayConstraints(result, schema);
   }
-  if (schema.type === void 0 && (Array.isArray(prefixItems) || Array.isArray(schema.items))) {
+  if (schema.type === void 0 && (isTupleSchema(schema) || // Validation needs no array branch for the separate `contains` check.
+  purpose === "runtime" && schema.contains !== void 0)) {
     const arraySchema = schemaToZodWithoutDefault(
       withoutObjectApplicators({ ...schema, type: "array" }),
       purpose,
@@ -1264,12 +1286,8 @@ function withoutArrayApplicators(definition) {
     "items",
     "additionalItems",
     "prefixItems",
-    "contains",
-    "minContains",
-    "maxContains",
     "minItems",
-    "maxItems",
-    "uniqueItems"
+    "maxItems"
   ]) {
     delete result[key];
   }
@@ -1608,16 +1626,38 @@ var uniqueItemsRefinement = `.refine((value) => {
   params: ${serializeJS(UNIQUE_ITEMS_PARAMS)},
 })`;
 function applyRequiredConstraint(result, schema, purpose) {
-  if (purpose !== "validation" || !Array.isArray(schema.required) || schema.required.length === 0) {
+  if (purpose !== "validation" || !Array.isArray(schema.required) || schema.required.length === 0 || // The object branch of a typeless schema already checks these.
+  schema.type === void 0 && TYPE_DEPENDENT_VALIDATION_KEYS.object.some(
+    (key) => schema[key] !== void 0
+  )) {
     return result;
   }
-  const requiredKeys = `[${schema.required.map((key) => serializeJS(key)).join(", ")}]`;
-  return `z.unknown().refine((value) =>
+  return `z.unknown().refine(${requiredRefinement(schema.required)}).pipe(${result})`;
+}
+function applyPropertyCountConstraints(result, schema, purpose) {
+  if (purpose !== "validation") return result;
+  for (const key of ["minProperties", "maxProperties"]) {
+    const bound = schema[key];
+    if (typeof bound !== "number") continue;
+    result = `z.unknown().refine(${propertyCountRefinement(key, bound)}).pipe(${result})`;
+  }
+  return result;
+}
+function propertyCountRefinement(key, bound) {
+  return `(value) =>
+  value === null ||
+  typeof value !== 'object' ||
+  Array.isArray(value) ||
+  Object.keys(value).length ${key === "minProperties" ? ">=" : "<="} ${bound}`;
+}
+function requiredRefinement(required) {
+  const requiredKeys = `[${required.map((key) => serializeJS(key)).join(", ")}]`;
+  return `(value) =>
   value === null ||
   typeof value !== 'object' ||
   Array.isArray(value) ||
   ${requiredKeys}.every((key) => Object.prototype.hasOwnProperty.call(value, key))
-).pipe(${result})`;
+`;
 }
 function applyNotConstraint(result, schema) {
   if (schema.not === void 0 || schema.not === false) return result;
@@ -1674,6 +1714,36 @@ function applyArrayConstraints(result, schema) {
   if (typeof schema.maxItems === "number") result += `.max(${schema.maxItems})`;
   return result;
 }
+function applyContainsConstraint(result, schema) {
+  if (schema.contains === void 0) return result;
+  const containsSchema = definitionToZod(schema.contains, "validation");
+  const bounds = schema;
+  const minContains = bounds.minContains ?? 1;
+  const maxContains = bounds.maxContains;
+  const maxCheck = typeof maxContains === "number" ? ` && matches <= ${maxContains}` : "";
+  const params = serializeJS(
+    {
+      ...CONTAINS_PARAMS,
+      schema: raw(serializeJSONValue(schema.contains)),
+      ...bounds.minContains === void 0 ? {} : { minContains },
+      ...maxContains === void 0 ? {} : { maxContains }
+    },
+    4
+  );
+  return `z.unknown().refine(
+  (value) => {
+    if (!Array.isArray(value)) return true;
+    const matches = value.filter(
+      (item) => (${containsSchema}).safeParse(item).success,
+    ).length;
+    return matches >= ${minContains}${maxCheck};
+  },
+  {
+    message: ${serializeJS(CONTAINS_MESSAGE)},
+    params: ${params},
+  },
+).pipe(${result})`;
+}
 function constToZod(value) {
   if (Array.isArray(value)) {
     return `z.tuple(${serializeJS(
@@ -1717,6 +1787,68 @@ function xorToZod(definitions, purpose) {
   if (schemas.length === 0) return "z.never()";
   if (schemas.length === 1) return schemas[0];
   return `z.xor(${serializeJS(schemas.map((schema) => raw(schema)))})`;
+}
+var TYPE_DEPENDENT_VALIDATION_KEYS = {
+  array: ["items", "additionalItems", "prefixItems", "minItems", "maxItems"],
+  number: [
+    "minimum",
+    "maximum",
+    "exclusiveMinimum",
+    "exclusiveMaximum",
+    "multipleOf"
+  ],
+  object: ["properties", "patternProperties", "additionalProperties"],
+  string: ["minLength", "maxLength", "pattern", "format"]
+};
+var OTHER_TYPE_CHECKS = {
+  array: "!Array.isArray(value)",
+  number: "typeof value !== 'number'",
+  object: "(value === null || typeof value !== 'object' || Array.isArray(value))",
+  string: "typeof value !== 'string'"
+};
+function otherTypesToZod(types) {
+  const key = types.join();
+  if (key === "array") return nonArrayToZod();
+  if (key === "object") return nonObjectToZod();
+  if (key === "array,object") return scalarToZod();
+  return `z.custom((value) => ${types.map((type) => OTHER_TYPE_CHECKS[type]).join(" && ")})`;
+}
+function typelessValidationSchemaToZod(schema, includePatternProperties) {
+  const keywords = schema;
+  const types = Object.keys(TYPE_DEPENDENT_VALIDATION_KEYS).filter(
+    (type) => TYPE_DEPENDENT_VALIDATION_KEYS[type].some(
+      (key) => keywords[key] !== void 0
+    )
+  );
+  if (types.length === 0) return null;
+  const members = types.map((type) => {
+    const typed = { type };
+    const keys = [...TYPE_DEPENDENT_VALIDATION_KEYS[type]];
+    if (type === "object") keys.push("required", "x-zod-unknownKeys");
+    for (const key of keys) {
+      if (keywords[key] !== void 0) typed[key] = keywords[key];
+    }
+    return raw(
+      definitionToZod(
+        typed,
+        "validation",
+        includePatternProperties
+      )
+    );
+  });
+  const typeChecks = `z.union(${serializeJS([
+    ...members,
+    raw(otherTypesToZod(types))
+  ])})`;
+  const shared = {};
+  for (const key of ["enum", "const", "oneOf", "anyOf", "allOf"]) {
+    if (keywords[key] !== void 0) shared[key] = keywords[key];
+  }
+  if (Object.keys(shared).length === 0) return typeChecks;
+  return `z.intersection(${typeChecks}, ${schemaToZodWithoutDefault(
+    shared,
+    "validation"
+  )})`;
 }
 function definitionToZod(definition, purpose, includePatternProperties = true) {
   if (definition === false) return "z.never()";
@@ -2426,7 +2558,7 @@ function canonicalizeSchemaExpressionNode(node) {
   });
   return `${import_typescript3.default.SyntaxKind[node.kind]}(${children.join(",")})`;
 }
-function canonicalizeSchemaExpressionText(text) {
+function schemaExpressionTextNode(text) {
   const source = import_typescript3.default.createSourceFile(
     "schema-expression.ts",
     `const schema = (${text});`,
@@ -2439,8 +2571,18 @@ function canonicalizeSchemaExpressionText(text) {
     return null;
   }
   const declaration = statement.declarationList.declarations[0];
-  if (!declaration?.initializer) return null;
-  return canonicalizeSchemaExpressionNode(declaration.initializer);
+  return declaration?.initializer ?? null;
+}
+function canonicalizeSchemaExpressionText(text) {
+  const node = schemaExpressionTextNode(text);
+  return node ? canonicalizeSchemaExpressionNode(node) : null;
+}
+function canonicalizeSchemaCallFirstArgumentText(text) {
+  const node = schemaExpressionTextNode(text);
+  if (!node) return null;
+  const call = unwrapExpression2(node);
+  if (!import_typescript3.default.isCallExpression(call) || call.arguments.length !== 1) return null;
+  return canonicalizeSchemaExpressionNode(call.arguments[0]);
 }
 function zodImportReceiver(receiver, imports) {
   const imported = imports?.get(receiver.text);
@@ -2558,6 +2700,7 @@ function notPipeSchema(value, bindings, imports, requireObject) {
     metadataNotSchema
   );
   if (notSchema === null) return null;
+  const excluded = mergeTypelessUnion(notSchema, "validation");
   const unknownSchema = schemaExpressionToValue(
     refinementCall.expression.expression,
     bindings,
@@ -2572,11 +2715,129 @@ function notPipeSchema(value, bindings, imports, requireObject) {
   );
   if (schema === null) return null;
   if (schema === false) return false;
-  if (schema === true) return { not: notSchema };
+  if (schema === true) return { not: excluded };
   return {
     ...schema,
-    not: schema.not === void 0 ? notSchema : { anyOf: [schema.not, notSchema] }
+    not: schema.not === void 0 ? excluded : { anyOf: [schema.not, excluded] }
   };
+}
+function containsRefinementSchemaExpression(refinement) {
+  const arrow = unwrapExpression2(refinement);
+  if (!import_typescript3.default.isArrowFunction(arrow) || arrow.parameters.length !== 1) return null;
+  const parameter = arrow.parameters[0];
+  if (!parameter || !import_typescript3.default.isIdentifier(parameter.name) || !import_typescript3.default.isBlock(arrow.body)) {
+    return null;
+  }
+  for (const statement of arrow.body.statements) {
+    if (!import_typescript3.default.isVariableStatement(statement)) continue;
+    for (const declaration of statement.declarationList.declarations) {
+      if (!declaration.initializer) continue;
+      const length = unwrapExpression2(declaration.initializer);
+      if (!import_typescript3.default.isPropertyAccessExpression(length) || length.name.text !== "length") {
+        continue;
+      }
+      const filterCall = unwrapExpression2(length.expression);
+      if (!import_typescript3.default.isCallExpression(filterCall) || !import_typescript3.default.isPropertyAccessExpression(filterCall.expression) || filterCall.expression.name.text !== "filter" || filterCall.arguments.length !== 1) {
+        continue;
+      }
+      const filterReceiver = unwrapExpression2(filterCall.expression.expression);
+      if (!import_typescript3.default.isIdentifier(filterReceiver) || filterReceiver.text !== parameter.name.text) {
+        continue;
+      }
+      const callback = unwrapExpression2(filterCall.arguments[0]);
+      if (!import_typescript3.default.isArrowFunction(callback) || callback.parameters.length !== 1 || import_typescript3.default.isBlock(callback.body)) {
+        continue;
+      }
+      const callbackParameter = callback.parameters[0];
+      if (!callbackParameter || !import_typescript3.default.isIdentifier(callbackParameter.name)) continue;
+      const body = unwrapExpression2(callback.body);
+      if (!import_typescript3.default.isPropertyAccessExpression(body) || body.name.text !== "success") {
+        continue;
+      }
+      const safeParse = unwrapExpression2(body.expression);
+      if (!import_typescript3.default.isCallExpression(safeParse) || !import_typescript3.default.isPropertyAccessExpression(safeParse.expression) || safeParse.expression.name.text !== "safeParse" || safeParse.arguments.length !== 1) {
+        continue;
+      }
+      const input = unwrapExpression2(safeParse.arguments[0]);
+      if (import_typescript3.default.isIdentifier(input) && input.text === callbackParameter.name.text) {
+        return unwrapExpression2(safeParse.expression.expression);
+      }
+    }
+  }
+  return null;
+}
+function containsPipeSchema(value, bindings, imports, requireObject) {
+  if (value.arguments.length !== 1) return null;
+  if (!import_typescript3.default.isPropertyAccessExpression(value.expression)) return null;
+  const refinementCall = unwrapExpression2(value.expression.expression);
+  if (!import_typescript3.default.isCallExpression(refinementCall) || !import_typescript3.default.isPropertyAccessExpression(refinementCall.expression) || refinementCall.expression.name.text !== "refine" || refinementCall.arguments.length !== 2) {
+    return null;
+  }
+  const refinement = refinementCall.arguments[0];
+  const options = refinementCall.arguments[1];
+  if (!refinement || !options) return null;
+  const containsSchemaExpression = containsRefinementSchemaExpression(refinement);
+  if (!containsSchemaExpression) return null;
+  const optionsObject = unwrapExpression2(options);
+  if (objectLiteralStringProperty(optionsObject, "message") !== CONTAINS_MESSAGE) {
+    return null;
+  }
+  const params = objectLiteralProperty(optionsObject, "params");
+  if (!params || objectLiteralStringProperty(params, "jsonSchemaKeyword") !== CONTAINS_PARAMS.jsonSchemaKeyword) {
+    return null;
+  }
+  const metadataSchemaExpression = objectLiteralProperty(params, "schema");
+  const metadataSchemaValue = metadataSchemaExpression ? jsonLiteralExpressionToValue(metadataSchemaExpression) : void 0;
+  if (metadataSchemaExpression && (metadataSchemaValue === void 0 || Array.isArray(metadataSchemaValue))) {
+    return null;
+  }
+  let generatedSchemaHint;
+  if (typeof metadataSchemaValue === "boolean") {
+    generatedSchemaHint = metadataSchemaValue;
+  } else if (typeof metadataSchemaValue === "object" && metadataSchemaValue !== null) {
+    generatedSchemaHint = metadataSchemaValue;
+  } else if (metadataSchemaExpression) {
+    return null;
+  }
+  const bounds = {};
+  for (const key of ["minContains", "maxContains"]) {
+    const boundExpression = objectLiteralProperty(params, key);
+    if (!boundExpression) continue;
+    const bound = jsonLiteralExpressionToValue(boundExpression);
+    if (typeof bound !== "number" || !Number.isInteger(bound) || bound < 0) {
+      return null;
+    }
+    bounds[key] = bound;
+  }
+  const containsSchema = schemaExpressionToValue(
+    containsSchemaExpression,
+    bindings,
+    imports,
+    false,
+    generatedSchemaHint
+  );
+  if (containsSchema === null) return null;
+  const unknownSchema = schemaExpressionToValue(
+    refinementCall.expression.expression,
+    bindings,
+    imports
+  );
+  if (unknownSchema !== true) return null;
+  const schema = schemaExpressionToValue(
+    value.arguments[0],
+    bindings,
+    imports,
+    requireObject
+  );
+  if (schema === null) return null;
+  if (schema === false) return false;
+  const containsKeywords = {
+    contains: mergeTypelessUnion(containsSchema, "validation"),
+    ...bounds
+  };
+  const base = mergeTypelessUnion(schema, "contains");
+  if (typeof base === "boolean") return containsKeywords;
+  return { ...base, ...containsKeywords };
 }
 function uniqueItemsPipeSchema(value, bindings, imports, requireObject) {
   if (value.arguments.length !== 1) return null;
@@ -2795,6 +3056,111 @@ function tupleLengthPipeSchema(value, bindings, imports, requireObject) {
     ...Number.isFinite(maxItems) ? { maxItems } : {}
   };
 }
+var TYPE_DEPENDENT_INSTANCES = Object.keys(
+  TYPE_DEPENDENT_VALIDATION_KEYS
+);
+var otherTypesChecks;
+function getOtherTypesChecks() {
+  if (otherTypesChecks) return otherTypesChecks;
+  otherTypesChecks = /* @__PURE__ */ new Map();
+  for (let bits = 1; bits < 1 << TYPE_DEPENDENT_INSTANCES.length; bits++) {
+    const types = TYPE_DEPENDENT_INSTANCES.filter((_, index) => bits & 1 << index);
+    const text = canonicalizeSchemaCallFirstArgumentText(otherTypesToZod(types));
+    if (text) otherTypesChecks.set(text, types);
+  }
+  return otherTypesChecks;
+}
+function mergeTypelessUnion(schema, context) {
+  if (typeof schema === "boolean" || schema.type !== void 0) return schema;
+  const { anyOf, ...rest } = schema;
+  const other = anyOf?.at(-1);
+  if (!anyOf || !isRecordValue(other) || !isRecordValue(other.not)) return schema;
+  if (Object.keys(other).length !== 1 || Object.keys(other.not).length !== 1) {
+    return schema;
+  }
+  const types = [other.not.type].flat();
+  if (types.length !== anyOf.length - 1) return schema;
+  const merged = {};
+  for (const [index, type] of types.entries()) {
+    const member = anyOf[index];
+    if (!isRecordValue(member) || member.type !== type) return schema;
+    if (!Object.hasOwn(TYPE_DEPENDENT_VALIDATION_KEYS, type)) return schema;
+    const keywords = TYPE_DEPENDENT_VALIDATION_KEYS[type];
+    for (const [key, value] of Object.entries(member)) {
+      if (key === "type" || value === void 0) continue;
+      const isObjectDetail = type === "object" && ["required", "x-zod-unknownKeys"].includes(key);
+      if (!keywords.includes(key) && !isObjectDetail) return schema;
+      if (key === "items" && value === true) continue;
+      if (key === "required" && Array.isArray(value) && value.length === 0) continue;
+      merged[key] = value;
+    }
+  }
+  if (Object.keys(merged).some((key) => Object.hasOwn(rest, key))) return schema;
+  if (context !== "validation") {
+    if (types[0] !== "array" || types.some((type) => !["array", "object"].includes(type))) {
+      return schema;
+    }
+    if (context === "runtime" && !isTupleSchema(merged)) return schema;
+  }
+  return { ...merged, ...rest };
+}
+function objectKeywordPipeSchema(value, bindings, imports) {
+  if (value.arguments.length !== 1) return null;
+  if (!import_typescript3.default.isPropertyAccessExpression(value.expression)) return null;
+  const refinementCall = unwrapExpression2(value.expression.expression);
+  if (!import_typescript3.default.isCallExpression(refinementCall) || !import_typescript3.default.isPropertyAccessExpression(refinementCall.expression) || refinementCall.expression.name.text !== "refine" || refinementCall.arguments.length !== 1) {
+    return null;
+  }
+  const refinement = unwrapExpression2(refinementCall.arguments[0]);
+  if (!import_typescript3.default.isArrowFunction(refinement) || import_typescript3.default.isBlock(refinement.body)) return null;
+  const body = unwrapExpression2(refinement.body);
+  if (!import_typescript3.default.isBinaryExpression(body)) return null;
+  const check = unwrapExpression2(body.right);
+  let keyword;
+  let generated;
+  if (import_typescript3.default.isCallExpression(check) && import_typescript3.default.isPropertyAccessExpression(check.expression)) {
+    const required = jsonLiteralExpressionToValue(
+      unwrapExpression2(check.expression.expression)
+    );
+    if (!Array.isArray(required)) return null;
+    const keys = required.filter((key) => typeof key === "string");
+    if (keys.length !== required.length) return null;
+    keyword = { required: keys };
+    generated = requiredRefinement(keys);
+  } else if (import_typescript3.default.isBinaryExpression(check)) {
+    const bound = jsonLiteralExpressionToValue(unwrapExpression2(check.right));
+    if (typeof bound !== "number") return null;
+    const key = check.operatorToken.kind === import_typescript3.default.SyntaxKind.GreaterThanEqualsToken ? "minProperties" : "maxProperties";
+    keyword = { [key]: bound };
+    generated = propertyCountRefinement(key, bound);
+  } else {
+    return null;
+  }
+  if (canonicalizeSchemaExpressionNode(refinement) !== canonicalizeSchemaExpressionText(generated)) {
+    return null;
+  }
+  const unknownSchema = schemaExpressionToValue(
+    refinementCall.expression.expression,
+    bindings,
+    imports
+  );
+  if (unknownSchema !== true) return null;
+  const schema = schemaExpressionToValue(value.arguments[0], bindings, imports);
+  if (schema === null || schema === false) return schema;
+  if (schema === true) return keyword;
+  const merged = {
+    ...schema,
+    ...keyword,
+    ...keyword.required && schema.required ? { required: [.../* @__PURE__ */ new Set([...schema.required, ...keyword.required])] } : {}
+  };
+  for (const key of ["minProperties", "maxProperties"]) {
+    const inner = schema[key];
+    const outer = keyword[key];
+    if (typeof inner !== "number" || typeof outer !== "number") continue;
+    merged[key] = key === "minProperties" ? Math.max(inner, outer) : Math.min(inner, outer);
+  }
+  return merged;
+}
 function schemaExpressionToValue(node, bindings, imports, requireObject = false, generatedSchemaHint) {
   const typed = typesCallSchema(node, bindings, imports);
   if (typed !== null) {
@@ -2828,6 +3194,15 @@ function schemaExpressionToValue(node, bindings, imports, requireObject = false,
         requireObject
       );
       if (notSchema !== null) return notSchema;
+      const containsSchema = containsPipeSchema(
+        value,
+        bindings,
+        imports,
+        requireObject
+      );
+      if (containsSchema !== null) return containsSchema;
+      const objectKeywordSchema = requireObject ? null : objectKeywordPipeSchema(value, bindings, imports);
+      if (objectKeywordSchema !== null) return objectKeywordSchema;
       const uniqueItemsSchema = uniqueItemsPipeSchema(
         value,
         bindings,
@@ -2939,6 +3314,12 @@ function schemaExpressionToValue(node, bindings, imports, requireObject = false,
   if (value.arguments.length === 0 && name.text === "unknown") {
     return requireObject ? null : true;
   }
+  if (name.text === "custom" && value.arguments.length === 1) {
+    const callback = canonicalizeSchemaExpressionNode(value.arguments[0]);
+    const types = getOtherTypesChecks().get(callback);
+    if (!types || requireObject) return null;
+    return { not: { type: types.length === 1 ? types[0] : [...types] } };
+  }
   const primitive = {
     string: "string",
     number: "number",
@@ -2986,7 +3367,7 @@ function schemaExpressionToValue(node, bindings, imports, requireObject = false,
       if (definition === null) return null;
       definitions.push(definition);
     }
-    return name.text === "union" ? { anyOf: definitions } : { oneOf: definitions };
+    return name.text === "union" ? mergeTypelessUnion({ anyOf: definitions }, "runtime") : { oneOf: definitions };
   }
   if (name.text === "intersection" && value.arguments.length === 2) {
     if (requireObject) return null;
