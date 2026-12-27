@@ -568,6 +568,12 @@ var V6_ARG_BINDINGS = [
   "system"
 ];
 
+// packages/graph-tools/src/conditionalSchema.ts
+var IF_THEN_ELSE_MESSAGE = "Value must match the schema selected by if/then/else";
+var IF_THEN_ELSE_PARAMS = {
+  jsonSchemaKeyword: "ifThenElse"
+};
+
 // packages/graph-tools/src/containsSchema.ts
 var CONTAINS_MESSAGE = "Array must contain the required number of matching items";
 var CONTAINS_PARAMS = { jsonSchemaKeyword: "contains" };
@@ -896,6 +902,9 @@ function getCompositionSiblings(schema) {
     "anyOf",
     "allOf",
     "not",
+    "if",
+    "then",
+    "else",
     "default",
     "uniqueItems",
     "title",
@@ -951,6 +960,7 @@ function jsonSchemaToZodWithPurpose(schema, purpose, includePatternProperties = 
   result = applyUniqueItemsConstraint(result, schema);
   result = applyContainsConstraint(result, schema);
   result = applyNotConstraint(result, schema);
+  result = applyConditionalConstraint(result, schema);
   if (purpose === "runtime" && schema.default !== void 0) {
     return `${result}.default(${serializeJSONValue(schema.default)})`;
   }
@@ -969,6 +979,9 @@ function zodCompositionSiblings(schema) {
     "anyOf",
     "allOf",
     "not",
+    "if",
+    "then",
+    "else",
     "default",
     "uniqueItems",
     "contains",
@@ -1003,11 +1016,14 @@ function schemaToZodWithoutDefault(schema, purpose, includePatternProperties = t
     );
   }
   if (isBigIntSchema(schema)) return "z.bigint()";
-  if (schema.enum) {
-    return enumToZod(schema.enum, purpose);
-  }
-  if (schema.const !== void 0) {
-    return constToZod(schema.const);
+  if (schema.enum || schema.const !== void 0) {
+    if (purpose !== "validation") {
+      return schema.enum ? enumToZod(schema.enum, purpose) : constToZod(schema.const);
+    }
+    return literalAndSiblingValidationToZod(
+      schema,
+      includePatternProperties
+    );
   }
   const compositions = [];
   if (schema.oneOf) compositions.push(xorToZod(schema.oneOf, purpose));
@@ -1041,6 +1057,9 @@ function schemaToZodWithoutDefault(schema, purpose, includePatternProperties = t
     const schemaWithoutDefault = { ...schema };
     delete schemaWithoutDefault.default;
     delete schemaWithoutDefault.uniqueItems;
+    delete schemaWithoutDefault.if;
+    delete schemaWithoutDefault.then;
+    delete schemaWithoutDefault.else;
     delete schemaWithoutDefault.contains;
     delete schemaWithoutDefault.minContains;
     delete schemaWithoutDefault.maxContains;
@@ -1678,6 +1697,34 @@ function applyNotConstraint(result, schema) {
   },
 ).pipe(${result})`;
 }
+function conditionalRefinement(ifSchema, thenSchema, elseSchema) {
+  return `(value) =>
+  (${ifSchema}).safeParse(value).success
+    ? (${thenSchema}).safeParse(value).success
+    : (${elseSchema}).safeParse(value).success`;
+}
+function applyConditionalConstraint(result, schema) {
+  if (schema.if === void 0) return result;
+  const ifSchema = definitionToZod(schema.if, "validation");
+  const thenSchema = schema.then === void 0 ? "z.unknown()" : definitionToZod(schema.then, "validation");
+  const elseSchema = schema.else === void 0 ? "z.unknown()" : definitionToZod(schema.else, "validation");
+  const params = serializeJS(
+    {
+      ...IF_THEN_ELSE_PARAMS,
+      if: raw(serializeJSONValue(schema.if)),
+      ...schema.then === void 0 ? {} : { then: raw(serializeJSONValue(schema.then)) },
+      ...schema.else === void 0 ? {} : { else: raw(serializeJSONValue(schema.else)) }
+    },
+    4
+  );
+  return `z.unknown().refine(
+  ${conditionalRefinement(ifSchema, thenSchema, elseSchema)},
+  {
+    message: ${serializeJS(IF_THEN_ELSE_MESSAGE)},
+    params: ${params},
+  },
+).pipe(${result})`;
+}
 function applyUniqueItemsConstraint(result, schema) {
   if (!schema.uniqueItems) return result;
   return `z.unknown()${uniqueItemsRefinement}.pipe(${result})`;
@@ -1743,6 +1790,48 @@ function applyContainsConstraint(result, schema) {
     params: ${params},
   },
 ).pipe(${result})`;
+}
+var JSON_SCHEMA_ANNOTATION_KEYS = /* @__PURE__ */ new Set([
+  "$id",
+  "$schema",
+  "$comment",
+  "title",
+  "description",
+  "default",
+  "definitions",
+  "examples",
+  "readOnly",
+  "writeOnly",
+  "deprecated"
+]);
+function literalAndSiblingValidationToZod(schema, includePatternProperties) {
+  const validators = [];
+  if (schema.enum) validators.push(enumToZod(schema.enum, "validation"));
+  if (schema.const !== void 0) validators.push(constToZod(schema.const));
+  const siblings = { ...schema };
+  delete siblings.enum;
+  delete siblings.const;
+  delete siblings.if;
+  delete siblings.then;
+  delete siblings.else;
+  delete siblings.not;
+  delete siblings.uniqueItems;
+  delete siblings.contains;
+  delete siblings.minContains;
+  delete siblings.maxContains;
+  delete siblings.minProperties;
+  delete siblings.maxProperties;
+  if (Object.keys(siblings).some(
+    (key) => !JSON_SCHEMA_ANNOTATION_KEYS.has(key)
+  )) {
+    validators.push(
+      definitionToZod(siblings, "validation", includePatternProperties)
+    );
+  }
+  return validators.slice(1).reduce(
+    (result, next) => `z.intersection(${result}, ${next})`,
+    validators[0]
+  );
 }
 function constToZod(value) {
   if (Array.isArray(value)) {
@@ -2645,6 +2734,44 @@ function generatedPatternPropertiesSchema(node, imports, requireObject) {
   }
   return metadata.schema;
 }
+function generatedPatternPropertiesConditionalBaseSchema(node, imports, requireObject) {
+  const metadata = patternPropertiesMetadata(node);
+  if (!metadata || !zodImportReceiver(metadata.receiver, imports)) return null;
+  if (metadata.schema.if === void 0) return null;
+  const generatedNode = schemaExpressionTextNode(
+    jsonSchemaToZod(metadata.schema)
+  );
+  if (!generatedNode) return null;
+  let generated = unwrapExpression2(generatedNode);
+  while (import_typescript3.default.isCallExpression(generated) && import_typescript3.default.isPropertyAccessExpression(generated.expression) && generated.expression.name.text === "default" && generated.arguments.length === 1) {
+    generated = unwrapExpression2(generated.expression.expression);
+  }
+  if (!import_typescript3.default.isCallExpression(generated) || !import_typescript3.default.isPropertyAccessExpression(generated.expression) || generated.expression.name.text !== "pipe" || generated.arguments.length !== 1 || canonicalizeSchemaExpressionNode(generated.arguments[0]) !== canonicalizeSchemaExpressionNode(node)) {
+    return null;
+  }
+  const baseSchema = { ...metadata.schema };
+  delete baseSchema.if;
+  delete baseSchema.then;
+  delete baseSchema.else;
+  delete baseSchema.default;
+  if (requireObject && baseSchema.type !== "object" && baseSchema.properties === void 0) {
+    return null;
+  }
+  return baseSchema;
+}
+function inputSafeParseSchemaExpression(expression, inputName) {
+  const success = unwrapExpression2(expression);
+  if (!import_typescript3.default.isPropertyAccessExpression(success) || success.name.text !== "success") {
+    return null;
+  }
+  const safeParse = unwrapExpression2(success.expression);
+  if (!import_typescript3.default.isCallExpression(safeParse) || !import_typescript3.default.isPropertyAccessExpression(safeParse.expression) || safeParse.expression.name.text !== "safeParse" || safeParse.arguments.length !== 1) {
+    return null;
+  }
+  const input = unwrapExpression2(safeParse.arguments[0]);
+  if (!import_typescript3.default.isIdentifier(input) || input.text !== inputName) return null;
+  return unwrapExpression2(safeParse.expression.expression);
+}
 function notRefinementSchemaExpression(refinement) {
   const arrow = unwrapExpression2(refinement);
   if (!import_typescript3.default.isArrowFunction(arrow) || arrow.parameters.length !== 1) return null;
@@ -2656,19 +2783,117 @@ function notRefinementSchemaExpression(refinement) {
   if (!import_typescript3.default.isPrefixUnaryExpression(body) || body.operator !== import_typescript3.default.SyntaxKind.ExclamationToken) {
     return null;
   }
-  const success = unwrapExpression2(body.operand);
-  if (!import_typescript3.default.isPropertyAccessExpression(success) || success.name.text !== "success") {
+  return inputSafeParseSchemaExpression(body.operand, parameter.name.text);
+}
+function conditionalRefinementSchemaExpressions(refinement) {
+  const arrow = unwrapExpression2(refinement);
+  if (!import_typescript3.default.isArrowFunction(arrow) || arrow.parameters.length !== 1) return null;
+  const parameter = arrow.parameters[0];
+  if (!parameter || !import_typescript3.default.isIdentifier(parameter.name) || import_typescript3.default.isBlock(arrow.body)) {
     return null;
   }
-  const safeParse = unwrapExpression2(success.expression);
-  if (!import_typescript3.default.isCallExpression(safeParse) || !import_typescript3.default.isPropertyAccessExpression(safeParse.expression) || safeParse.expression.name.text !== "safeParse" || safeParse.arguments.length !== 1) {
+  const body = unwrapExpression2(arrow.body);
+  if (!import_typescript3.default.isConditionalExpression(body)) return null;
+  const inputName = parameter.name.text;
+  const ifSchema = inputSafeParseSchemaExpression(body.condition, inputName);
+  const thenSchema = inputSafeParseSchemaExpression(body.whenTrue, inputName);
+  const elseSchema = inputSafeParseSchemaExpression(body.whenFalse, inputName);
+  return ifSchema && thenSchema && elseSchema ? { ifSchema, thenSchema, elseSchema } : null;
+}
+function conditionalSchemaMetadata(params, key) {
+  const expression = objectLiteralProperty(params, key);
+  if (!expression) return { present: false };
+  const value = jsonLiteralExpressionToValue(expression);
+  if (typeof value === "boolean") return { present: true, schema: value };
+  if (typeof value === "object" && value !== null && !Array.isArray(value)) {
+    return { present: true, schema: value };
+  }
+  return null;
+}
+function conditionalPipeSchema(value, bindings, imports, requireObject) {
+  if (value.arguments.length !== 1) return null;
+  if (!import_typescript3.default.isPropertyAccessExpression(value.expression)) return null;
+  const refinementCall = unwrapExpression2(value.expression.expression);
+  if (!import_typescript3.default.isCallExpression(refinementCall) || !import_typescript3.default.isPropertyAccessExpression(refinementCall.expression) || refinementCall.expression.name.text !== "refine" || refinementCall.arguments.length !== 2) {
     return null;
   }
-  const input = unwrapExpression2(safeParse.arguments[0]);
-  if (!import_typescript3.default.isIdentifier(input) || input.text !== parameter.name.text) {
+  const refinement = refinementCall.arguments[0];
+  const options = refinementCall.arguments[1];
+  if (!refinement || !options) return null;
+  const expressions = conditionalRefinementSchemaExpressions(refinement);
+  if (!expressions) return null;
+  const optionsObject = unwrapExpression2(options);
+  if (objectLiteralStringProperty(optionsObject, "message") !== IF_THEN_ELSE_MESSAGE) {
     return null;
   }
-  return unwrapExpression2(safeParse.expression.expression);
+  const params = objectLiteralProperty(optionsObject, "params");
+  if (!params || objectLiteralStringProperty(params, "jsonSchemaKeyword") !== IF_THEN_ELSE_PARAMS.jsonSchemaKeyword) {
+    return null;
+  }
+  const metadata = {
+    if: conditionalSchemaMetadata(params, "if"),
+    then: conditionalSchemaMetadata(params, "then"),
+    else: conditionalSchemaMetadata(params, "else")
+  };
+  if (!metadata.if || !metadata.then || !metadata.else || !metadata.if.present) {
+    return null;
+  }
+  const parseBranch = (expression, branch) => {
+    const parsed = schemaExpressionToValue(
+      expression,
+      bindings,
+      imports,
+      false,
+      metadata[branch]?.schema
+    );
+    return parsed === null ? null : mergeTypelessUnion(parsed, "validation");
+  };
+  const ifSchema = parseBranch(expressions.ifSchema, "if");
+  const thenSchema = parseBranch(expressions.thenSchema, "then");
+  const elseSchema = parseBranch(expressions.elseSchema, "else");
+  if (ifSchema === null || thenSchema === null || elseSchema === null) {
+    return null;
+  }
+  const unknownSchema = schemaExpressionToValue(
+    refinementCall.expression.expression,
+    bindings,
+    imports
+  );
+  if (unknownSchema !== true) return null;
+  let schema = schemaExpressionToValue(
+    value.arguments[0],
+    bindings,
+    imports,
+    requireObject
+  );
+  schema ??= generatedPatternPropertiesConditionalBaseSchema(
+    value.arguments[0],
+    imports,
+    requireObject
+  );
+  if (schema === null) return null;
+  if (schema === false) return false;
+  const conditional = { if: ifSchema };
+  if (metadata.then.present || thenSchema !== true) {
+    conditional.then = thenSchema;
+  }
+  if (metadata.else.present || elseSchema !== true) {
+    conditional.else = elseSchema;
+  }
+  if (schema === true) return conditional;
+  if (Object.hasOwn(schema, "if")) {
+    const {
+      if: nestedIf,
+      then: nestedThen,
+      else: nestedElse,
+      ...nestedRest
+    } = schema;
+    const nested = { ...nestedRest, if: nestedIf };
+    if (nestedThen !== void 0) nested.then = nestedThen;
+    if (nestedElse !== void 0) nested.else = nestedElse;
+    return { allOf: [nested], ...conditional };
+  }
+  return { ...schema, ...conditional };
 }
 function notPipeSchema(value, bindings, imports, requireObject) {
   if (value.arguments.length !== 1) return null;
@@ -3194,6 +3419,13 @@ function schemaExpressionToValue(node, bindings, imports, requireObject = false,
         requireObject
       );
       if (notSchema !== null) return notSchema;
+      const conditionalSchema = conditionalPipeSchema(
+        value,
+        bindings,
+        imports,
+        requireObject
+      );
+      if (conditionalSchema !== null) return conditionalSchema;
       const containsSchema = containsPipeSchema(
         value,
         bindings,
