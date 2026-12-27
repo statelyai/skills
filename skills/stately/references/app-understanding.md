@@ -19,6 +19,12 @@ The coding host reads source. Stately stores and displays the resulting estimate
    settings and preferences, configuration options and environment variables,
    keyboard shortcuts and gestures, themes and localization, integrations,
    import and export, and CLI or API commands.
+   Give each feature its exact facts, each with a `source` and a `quote` of the
+   code that proves it: `availability` (plan, role, platform, stage, setting),
+   every way to do it in `ways`, settings, limits and errors in `facts`, and
+   releases in `changes`. Quote the constant, label or check that would change
+   if the fact did. `statelyai spec status` looks for the quotes without AI.
+   Leave out what the code does not show; an absent list means unknown.
 3. Save one core task first with `save_stately_models`. Include the feature,
    story, requirement and a success scenario. Check the response, then save
    the remaining inventory in batches before any flow work.
