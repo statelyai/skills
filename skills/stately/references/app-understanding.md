@@ -53,6 +53,12 @@ The coding host reads source. Stately stores and displays the resulting estimate
 6. Return the project Features URL, scope and gaps. The user reads
    through the inventory before future updates.
 
+For docs the user already has, run `statelyai spec check-docs <folder>`: it lists
+the sentences the product contradicts, without AI. Compare each one with the
+product before you edit the page. `statelyai spec changes` lists what changed for
+readers since the last version, for release notes. `statelyai spec export
+--format pages --out <folder>` writes a page per feature for their docs site.
+
 ## Prove a flow against the running app
 
 Reading source shows what an app should do. Generated tests show what it does.
