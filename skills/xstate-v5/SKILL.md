@@ -5,28 +5,9 @@ description: Design, implement, review, and migrate XState v5 state machines and
 
 # XState v5
 
-Use this skill for **state machine and statechart engineering first** and API correctness second.
-
-This skill is **v5-only**. When examples, blog posts, answers, or local code smell v4-ish, translate them rather than mixing versions. Prefer local repo code and official v5 docs over generic memory.
-
-Your job:
-
-- choose between `xstate` and `@xstate/store`
-- design a sound machine or actor system from messy requirements
-- write modern XState v5 **TypeScript** code in a consistent style
-- review, repair, or improve existing XState code
-- migrate legacy v4-ish patterns when they appear
-- choose the right actor kind and action shape when the problem is not just `assign(...)` plus `fromPromise(...)`
-- connect machines and actors to `@xstate/react`, `@xstate/vue`, `@xstate/svelte`, or `@xstate/solid` when needed
-
-## First pass
-
-In an existing codebase:
-
-1. Inspect local `package.json` files and imports.
-2. Read nearby machines, stores, actors, and adapter usage.
-3. Distinguish between new code, local edits, and migration work before choosing how opinionated to be.
-4. Preserve surrounding style by default.
+Use XState v5 APIs. In an existing codebase, check the installed version and
+read the nearby machines, actors, stores, and adapter usage. Use the official
+v5 docs when local examples use legacy APIs.
 
 ## Task mode
 
@@ -59,35 +40,48 @@ Prefer XState when the domain has one or more of these:
 
 If the problem is too simple for a machine, say so plainly and recommend `@xstate/store`.
 
-## Workflow
+## Design and implement
 
-When requirements are fuzzy:
+1. Name the modes, domain events, guards, and side effects. Sketch the
+   transitions when requirements are unclear.
+2. Keep modes in states and durable data in context. Compute derived values in
+   functions or selectors. Carry one-step data in event payloads.
+3. Choose a guard for a condition and a state for a mode with its own behavior.
+   Give child actors independent lifecycles or internal steps that the parent
+   does not need to manage.
+4. Implement the transition that owns each update. Use invoked actors for
+   processes tied to a state's lifetime and actions for transition effects.
+   Consider emitted events when consumers need a direct notification.
 
-1. Sketch the machine shape first.
-2. Name the important states, events, context, actors, and tags.
-3. Call out uncertainty or tradeoffs briefly.
-4. Then write the code.
+## Example
 
-When requirements are already clear, keep the sketch short or implicit and move to code.
+An editor begins closed, accepts `editor.opened`, and returns to `closed`
+on `editor.closed`. Use the actor snapshot to check the current mode.
 
-Do not over-refactor existing code for conceptual purity. Improve the model where it matters, but preserve working structure when a larger rewrite is not justified.
+```ts
+import assert from 'node:assert/strict';
+import { createActor, setup } from 'xstate';
 
-## Modeling questions
+const editor = setup({
+	types: {
+		events: {} as { type: 'editor.opened' } | { type: 'editor.closed' },
+	},
+}).createMachine({
+	initial: 'closed',
+	states: {
+		closed: { on: { 'editor.opened': { target: 'open' } } },
+		open: { on: { 'editor.closed': { target: 'closed' } } },
+	},
+});
 
-Use these questions before writing or revising code:
-
-- What are the finite states? Put **modes** in states, not in context.
-- What belongs in context? Keep only durable data, not derivable booleans or duplicated mode.
-- What are the domain events? Prefer meaningful names, often dot-separated, such as `form.submitted` or `order.confirmed`.
-- What should be a guard versus a separate branch state?
-- What side effects should be invoked actors versus transition actions?
-- Can an event carry the needed data instead of stashing temporary relay data in context for a later state?
-- Is `fromPromise(...)` actually the right actor, or is this a callback/subscription protocol that should send events back over time?
-- Should the machine emit events to the surrounding system instead of forcing consumers to infer everything from context?
-- Should a child concern be a spawned/invoked actor instead of more parent complexity?
-- Does the parent really need these extra intermediate states, or should a child actor own that internal detail?
-- Which states need tags for UI semantics such as `'loading'`, `'error'`, or `'dirty'`?
-- Can the UI use `snapshot.matches(...)`, tags, or `snapshot.can(...)` instead of extra booleans?
+const actor = createActor(editor).start();
+assert.equal(actor.getSnapshot().can({ type: 'editor.closed' }), false);
+actor.send({ type: 'editor.opened' });
+assert.equal(actor.getSnapshot().matches('open'), true);
+actor.send({ type: 'editor.closed' });
+assert.equal(actor.getSnapshot().matches('closed'), true);
+actor.stop();
+```
 
 ## Preferred v5 patterns
 
@@ -100,21 +94,22 @@ For **new code**, prefer these patterns unless the local codebase has a strong r
 - Prefer arrays for `actions`, even for a single action, when that keeps the shape consistent.
 - Prefer action and guard objects such as `{ type: 'track' }` or `{ type: 'isValid', params: ... }` when the intent is reusable or named.
 - Prefer `tags: []` for UI semantics and cross-cutting state meaning.
-- Prefer domain-oriented event names; preserve local naming conventions if they are already established.
-- In parallel states, keep transitions local to the region or substate whose lifecycle should change. Avoid region-root transitions that target sibling regions or use `reenter: true` unless resetting that whole source region is intentional.
-- Prefer plain functions for derived values instead of storing derivable data in context.
-- Prefer event payloads over temporary context relay when one state only needs to pass data to the next step.
+- In a parallel state, place a transition on the substate or region whose
+  lifecycle needs to change. Check region-root transitions that target a
+  sibling region or use `reenter: true`. They can reset the source region to
+  its initial substate and cancel active invokes.
 - Prefer passing data into named actions and guards via `params` instead of reaching into `event` directly.
 - Do not treat `assign(...)` as the only action pattern. For typed reusable logic beyond simple context updates, consider setup-scoped helpers from a `const machineSetup = setup(...)` object, such as `machineSetup.createAction(...)`, `machineSetup.enqueueActions(...)`, and `machineSetup.emit(...)`, or named action objects when they fit the behavior better.
-- When a named `assign(...)` action updates multiple context properties, every property updater shares the same `params` type. Use one coherent params object for all updated fields, or split the work into separate named actions. Do not mix incompatible params shapes inside one assigner.
+- Use one `params` type across the property updaters in a named `assign(...)`.
+  Split the assigners if their parameters differ.
 - When an implementation must inspect `event` and the type is not obvious, prefer `assertEvent(...)` for narrowing.
 - Avoid `as any` and other loose casts in examples and final code unless there is no cleaner local option.
 - Choose actor logic intentionally: prefer `fromPromise(...)` for one request/one result, and prefer `fromCallback(...)` for subscriptions, timers, external callbacks, and multi-event protocols that send events back over time.
 - Consider `emit(...)` when the machine should notify the surrounding system directly.
-- Keep parent states coarse when possible. If extra intermediate states mainly model an implementation detail, prefer letting a child actor own that internal behavior.
-- If you show multiple files, wire them completely. Include real imports/exports for referenced modules and components, or keep the example smaller.
 
-Keep event naming consistent. The `.` in event names is useful and meaningful, including for partial event descriptors and clearer domain grouping. See the official docs on [events and transitions](https://stately.ai/docs/transitions) and [TypeScript narrowing with `assertEvent(...)`](https://stately.ai/docs/typescript).
+Use domain events and follow local naming conventions. Dot-separated names
+can group related events for [partial event descriptors](https://stately.ai/docs/transitions).
+See [TypeScript narrowing](https://stately.ai/docs/typescript) for `assertEvent(...)`.
 
 See `references/examples.md` for canonical code shapes, `references/advanced-patterns.md` when the task involves typed actions beyond `assign(...)`, callback actors, emitted events, or persistence/hydration, and `references/observables-and-inspection.md` for `fromObservable(...)`, inspection, and browser inspector patterns.
 
@@ -125,7 +120,6 @@ Prefer letting the machine drive UI behavior:
 - use `snapshot.matches(...)` for finite mode checks
 - use tags for semantic checks such as loading, saving, or dirty
 - use `snapshot.can(...)` to drive whether an event is currently valid
-- avoid parallel piles of manual booleans that restate machine truth
 
 If a component owns a small local actor, `useMachine(...)` is often enough.
 
@@ -137,21 +131,12 @@ If an actor is shared, long-lived, or performance-sensitive:
 
 See `references/adapters.md` for concise adapter guidance.
 
-## Review and repair guidance
+## Review and repair
 
-When reviewing or fixing XState code, look for:
-
-- finite mode stored in context instead of states
-- giant machines that should be split into child actors
-- side effects hidden in random callbacks or mixed into assigners
-- v4 and v5 concepts mixed together in the same machine
-- state names and event names that describe UI mechanics instead of domain meaning
-- extra booleans that should be replaced by `matches(...)`, tags, or selectors
-- missed opportunities to use `@xstate/store` when the problem is simple
-- named `assign(...)` actions whose property updaters implicitly expect different `params` shapes
-- parallel-region root transitions that target sibling regions or use `reenter: true`; in v5 these can re-enter the source region, reset it to its initial substate, and cancel in-flight invokes
-
-Avoid pushing decomposition too far. Actor boundaries are useful when they improve clarity, ownership, or concurrency. Do not split for its own sake.
+Trace one expected event sequence and the sequence that exposes the bug.
+Check mode ownership, actor lifecycles, and whether effects run in the correct
+place. Apply the v5 patterns above to the code under review. In parallel
+regions, check which state exits and whether any invoke restarts.
 
 ## Migration
 
@@ -173,7 +158,7 @@ For migration tasks:
 - explain any non-local refactor you choose to make
 - do not preserve dead or invalid hook option patterns just because they existed nearby
 - when migrating React usage, prefer valid current hook surfaces over trying to smuggle old `interpret`-style implementation overrides into `useMachine(...)`
-- inspect `type: 'parallel'` region-root transitions before copying v4 shapes into v5; move handlers down to the owning substate/region, or coordinate from a parent only when broader re-entry is intentional
+- apply the parallel transition rules above when migrating v4 regions
 
 Use `references/v4-to-v5-quick-ref.md` for quick translation patterns.
 
@@ -188,18 +173,19 @@ When persistence or hydration matters:
 
 See `references/advanced-patterns.md` for concrete persistence and hydration patterns.
 
-## Testing
+## Verify behavior
 
-Do not introduce testing guidance unless the user asks about testing or requests tests.
+Type-check changed code and run the relevant existing tests. If the flow has
+no focused test, start an actor, send the affected events, and inspect the
+resulting snapshots. Include a rejected event or failure path when the change
+affects one. If a check fails, trace the first unexpected snapshot back to its
+transition, guard, or invoke, correct it, and rerun the same check. Report
+which checks you ran.
 
-If they do ask, keep it brief:
-
-- test key transitions and guards
-- test happy path and failure path actor behavior
-- test the UI against machine state rather than duplicating stateful logic
-- mention model-based testing utilities when useful
-
-If a link would help, point them to the XState [testing](https://stately.ai/docs/testing) and [graph/path generation](https://stately.ai/docs/graph) docs.
+When asked to write tests, assert transitions, guards, and actor outcomes. For
+UI tests, check the behavior users can observe. See
+[XState testing](https://stately.ai/docs/testing) and
+[path generation](https://stately.ai/docs/graph).
 
 ## Optional tools
 
@@ -218,20 +204,7 @@ Prefer this output shape:
 3. Brief rationale explaining states, events, context, actors, and tags.
 4. Migration notes only if relevant.
 
-Prefer fewer complete files over a larger but partially wired example. Do not sketch extra shell files unless they are fully wired.
-
-See `references/examples.md` for more canonical examples that can grow over time.
-
-## Final self-check
-
-Before you answer, do a quick compile-minded pass:
-
-- every JSX component from another file has a real import
-- every imported symbol is actually exported by the shown file
-- every `send(...)` and `snapshot.can(...)` call uses real event objects
-- async work uses `actors`/`fromPromise` and `invoke.input`, not legacy shapes
-- if you reference an external helper from the prompt or surrounding system, declare its signature or show enough typed shape for the example to stand on its own
-- migration examples do not pass invalid implementation override objects into hooks just to preserve dead local code
-- no placeholder shell files, omitted imports, `...`, or pseudocode in code fences that are meant to be runnable
-
-If a complete multi-file answer is getting bulky, remove the shell file and keep the smaller set of files that still demonstrates the pattern correctly.
+Keep examples runnable. Include real imports, typed event objects, and any
+referenced helpers. For invoked work, check the actor and `invoke.input` shape.
+If the example needs unrelated files, reduce it to the code that demonstrates
+the behavior.

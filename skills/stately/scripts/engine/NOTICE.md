@@ -27,3 +27,6 @@ upstream guide; package metadata contains only the ESM runtime boundary.
 
 SANY additionally exposes loaded module names for exact local dependency
 bindings. This is provenance metadata; checking algorithms remain unchanged.
+
+Both CLI workers load view modules through an asynchronous module wrapper.
+This keeps caught errors out of Node's synchronous module diagnostics.

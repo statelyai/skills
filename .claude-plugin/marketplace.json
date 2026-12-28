@@ -13,7 +13,8 @@
       "skills": [
         "./skills/stately",
         "./skills/xstate-v5",
-        "./skills/xstate-v6"
+        "./skills/xstate-v6",
+        "./skills/inspect-app"
       ]
     }
   ]

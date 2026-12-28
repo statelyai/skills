@@ -123,7 +123,7 @@ const page = `<!doctype html>
       if (edges.length > 1) branched.add(source + '\\n' + event);
       else if (dims.transitions.coveredIds.includes(id)) edges.forEach((e) => covered.add(e.id));
     }
-    // @xstate/test finds reachable states from static targets, and a function
+    // @statelyai/test finds reachable states from static targets, and a function
     // transition has none, so transitions out of states reached only through
     // one are "unknown". Once a run covers such a source, they are uncovered.
     for (const id of dims.transitions?.unknown ?? []) {

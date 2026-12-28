@@ -1,6 +1,6 @@
 ---
 name: stately
-description: Generate a diagram of a process or flow in Stately, model a flow as an interactive Stately statechart, check a protocol or flow against invariants with a bundled native statechart checker (TLA+ optional), find implicit state machines in application code, make them explicit as checked XState machines, check a fix, and review a diff or pull request for state bugs. Use for /stately, /statechart (check a TLA+ spec and draw it as a statechart), "find all of the implicit state machines in my app", "make these flags explicit", "check my fix", statechart or protocol analysis, safety/liveness/deadlock checks, counterexample replay, hidden-state discovery, state-bug review of a change, app behavior documentation, and visual behavior proposals in any framework.
+description: Write and edit XState machines (XState v6 by default) and check each one after every edit, generate a diagram of a process or flow in Stately, model a flow as an interactive Stately statechart, check a protocol or flow against invariants with a bundled native statechart checker (TLA+ optional), find implicit state machines in application code, make them explicit as checked XState machines, check a fix, and review a diff or pull request for state bugs. Use for /stately, /statechart (check a TLA+ spec and draw it as a statechart), "find all of the implicit state machines in my app", "make these flags explicit", "check my fix", statechart or protocol analysis, safety/liveness/deadlock checks, counterexample replay, hidden-state discovery, state-bug review of a change, app behavior documentation, and visual behavior proposals in any framework.
 ---
 
 # Stately
@@ -9,6 +9,7 @@ Common requests and their workflows:
 
 | Request                                                         | Section                                                           |
 | --------------------------------------------------------------- | ----------------------------------------------------------------- |
+| writing or editing any XState machine                           | [Write or edit a machine](#write-or-edit-a-machine)               |
 | "use Stately to generate a diagram of ..."                      | [Generate a diagram](#generate-a-diagram)                         |
 | "model this flow"                                               | [Model a flow](#model-a-flow)                                     |
 | "show me the happy path" or "play through this scenario"        | [Present scenarios](#present-scenarios)                           |
@@ -19,6 +20,7 @@ Common requests and their workflows:
 | "make these flags explicit" or "turn this into a state machine" | [Make a machine explicit](#make-a-machine-explicit)               |
 | "check my fix" or "does this change fix the bug"                | [Check a fix](#check-a-fix)                                       |
 | "review this PR for state bugs"                                 | [Review a change for state bugs](#review-a-change-for-state-bugs) |
+| "set up Stately in this project"                                | [Set up a project](#set-up-a-project)                             |
 
 Rules that apply everywhere: preserve the application's framework and test
 runner. Finding, checking, and reviewing never require XState or pstack and
@@ -35,9 +37,8 @@ Show every diagram in Stately: implicit-machine candidates, bug paths, check
 results, and scenarios. Use `visualize_machine` or `visualize_machines` for a
 link to an unsaved graph, `save_stately_models` and
 `save_stately_check_result` for saved ones, and `open_stately_editor` with
-`session.highlights` when the user asks to see a path on a saved model. A link
-in the answer is enough; open the editor only on request, and keep background
-documentation quiet. If a save the user asked for is not permitted or fails,
+`session.highlights` when the user asks to see a path on a saved model. Prefer an inline diagram for walkthroughs. Open the full editor only on
+request and keep background documentation quiet. If a save the user asked for is not permitted or fails,
 report any models the error lists as saved. For several remaining models, call
 `visualize_machines` in batches of up to 20. For one remaining model, call
 `visualize_machine`.
@@ -46,9 +47,8 @@ saves. Copy each returned link exactly as the tool returned it, and say so when
 the tool returns no link. Without a connection or sign-in, give an XState v6
 config (JSON or TypeScript) the user can import into Stately, and say how to
 sign in (in Claude Code, run `/mcp` and authenticate `stately`; in Codex, run
-`codex mcp login stately`). Mermaid appears only in comments posted to a pull
-request, next to the Stately link, because reviewers may lack project access
-and GitHub renders Mermaid inline.
+`codex mcp login stately`). Never put Mermaid in a comment posted to a pull
+request. Link to the diagram in Stately instead.
 
 When multiple Stately tool prefixes are available, treat each as a separate
 connection. Keep the connection that saved or successfully read a model for
@@ -62,6 +62,56 @@ available, prefer a connection with `permissions.canEdit` for that project.
 If none can read it, stop the saved-model check and report the access failure.
 Check a separate source estimate only when requested, and label it as a
 different model.
+
+## Write or edit a machine
+
+Use XState v6 for new machines unless the project already depends on XState
+v5 (check the importing workspace's `package.json`). v6 is not v5 with new
+names: read `node_modules/xstate/docs/cheatsheet.md` (and
+`xstate-v5-to-v6.md` when converting) from the installed package before
+writing one. In v6:
+
+- Write an unconditional transition as an object:
+  `on: { GO: { target: 'done' } }`. Bare strings are invalid in `on`,
+  `after`, `always`, `onDone`, `onError` and choice branches;
+  `initial: 'idle'` stays a string.
+- Write a guarded transition or a context update as a transition function
+  that returns `{ target }`, `{ context }` (a shallow patch), both, or
+  `undefined` when the event is not handled. Action creators such as
+  `assign`, `raise` and `sendTo` are not exported; queue effects with the
+  function's `enq` argument.
+- Use `createFSM` from `xstate/fsm` for a flat machine with no hierarchy,
+  parallel regions or actors.
+- Give every state a way out (retry, cancel, reset) or mark it
+  `type: 'final'`. `createFSM` has no final states and rejects `type`: leave a
+  state that ends the flow without transitions.
+
+After every write or edit of a file that defines a machine, check it. The
+Stately plugin's after-edit hook does this automatically in Claude Code,
+Cursor and Codex (when hooks are enabled) and returns the result with the
+edit. Without the hook, run:
+
+```sh
+sh SKILL_DIR/scripts/stately-check check-source path/to/machine.ts
+```
+
+It reads each machine in the file without executing it and reports v6 syntax
+errors, imports v6 no longer exports, invalid targets, dead ends (a non-final
+state no event leaves) and unreachable states (whichever way each guard goes).
+When
+`machine.rules.json` (or `machine.<machineId>.rules.json`) sits beside the
+source, it also checks those rules with real guard and action expressions;
+the format is in [native-checking.md](references/native-checking.md#rules-file).
+When the user states a requirement ("never charge twice", "a locked door
+never opens"), write it as a rule in that file before writing the machine,
+then edit until every rule holds. Rules are not checked on machines whose
+transitions are functions, because their conditions and context updates are
+not read statically; cover those requirements with a test that sends the
+events and asserts the state. Fix each reported problem before moving on;
+a finding the user wants kept (a deliberate terminal state) becomes
+`type: 'final'` (except in `createFSM`), not an ignored warning. Report the last check's outcome with
+the change. In hosts without a shell, call `check_machine` with the machine
+config and rules instead.
 
 ## Generate a diagram
 
@@ -135,14 +185,33 @@ or actors.
 
 ## Show a state machine
 
-For “show me a state machine,” call `open_stately_editor` once with the saved
-`machineId` or a supplied `source: { format, content }`. Set
-`session: { view: "standalone", mode: "view" }` and add `session.simulation`
-when the event sequence is known. Start at step 0 unless the user specifies
-a different step. Use `read_stately_model` for background reads.
-Use the mapping workflow for requests to map application behavior.
-If the host lacks standalone editor options, use one available viewer and
-describe which presentation options its schema supports.
+For one supplied or newly authored machine, use `visualize_machine` once.
+For a saved machine, use `open_stately_editor` with its `machineId` and
+`session: { view: "standalone", mode: "view" }`. Add `session.simulation`
+when the event sequence is known. Start at step 0 unless asked otherwise.
+Use `read_stately_model` for background reads. Use the mapping workflow
+for requests to map application behavior.
+
+### Explain a bug or pull request
+
+1. Read the failing test or reproduction. Keep the states, transitions,
+   guards and event payloads that cause the problem. Preserve the runtime
+   profile. Distinguish the observed failure from the expected outcome.
+2. Use an XGraph copy. For source code, use `convert_machine` to get the
+   graph and its IDs. Add short notes to `graph.annotations` near the cause
+   and consequence. Each note needs a unique ID. Use the containing state
+   as `parentId` and the affected state or transition ID in `referenceIds`.
+   For example, a note beside state `B` inside `P` can use
+   `{"type":"node","id":"why","parentId":"P","content":"B has no children to exit.","data":{"referenceIds":["B"],"placement":"right"}}`.
+3. Call `visualize_machine` with `source: { format: "xgraph", content: graph }`
+   and `session: { simulation: { events: [{ type: "E" }] } }`, replacing
+   `E` with the actual events. Omit `workspaceId`. If the tool lacks
+   `session`, use `open_stately_editor` with the same source and session
+   when supported. Never save the annotated copy unless asked.
+4. Show the inline replay when supported. Tell the user what to inspect
+   after stepping forward. Provide the returned link if the host cannot
+   display the app. A replay uses the editor runtime. Verify the PR's
+   behavior against its tests before claiming the fix works.
 
 ## Visualize a TLA+ spec
 
@@ -193,16 +262,18 @@ input, and context from the model and source. Clarify ambiguous outcomes.
 - Explicit requests for highlighting or simulation override these wording
   conventions. They are not reserved phrases.
 
-Pass the selected saved `machineId` or supplied `source` and `session` to `open_stately_editor`. These
-options are session-only. Highlight groups replace the whole list; `[]` clears it.
-During simulation, normal current-step highlights replace custom annotations.
+Use `open_stately_editor` for a saved `machineId` or `visualize_machine` for a
+temporary `source`. Pass `session` to the selected tool. Highlight groups replace the whole list; `[]` clears it.
+Simulation highlights the current step. Attached XGraph notes stay visible.
 Opening a scenario loads its history for user navigation. Do not simulate clicks,
 add an autoplay loop, execute external actors, or wait for timers. Report replay
 diagnostics and the selected step. Ignored events count as steps, but do not prove
 the intended transition occurred.
 
-See [session presentation](https://github.com/statelyai/viz/blob/main/docs/editor/session-presentation.md#ask-for-highlights-or-simulation)
-for concrete MCP calls and the highlight/simulation distinction.
+For example, highlight a path on a saved model with
+`open_stately_editor({ machineId, session: { highlights: [{ kind: "scenario", scenario: { events: [{ type: "SUBMIT" }] } }] } })`,
+or play it with
+`open_stately_editor({ machineId, session: { simulation: { events: [{ type: "SUBMIT" }] } } })`.
 
 ## Check invariants
 
@@ -341,7 +412,7 @@ re-trace it from its cited lines.
    holds in the model with those conditions unconfirmed. Link the native view
    and local report, and give a reproduction command with a new `--out`. The
    saved native view is the primary output for native and TLA+ runs alike.
-   Render `chart.mmd` or an SVG with
+   Only TLA+ runs write a `chart.mmd`. Render it to SVG with
    `sh SKILL_DIR/scripts/stately-check render RUN_DIR/chart.mmd` only when the
    user asks for it ([render.md](references/render.md)).
 7. Report every lead in the ledger as a checker finding (rule and trace), a
@@ -468,6 +539,17 @@ change introduces or makes reachable, each with its state, event, numbered
 `path:line` sequence, acting line, consequence, and a test sketch, plus a
 Stately bug path diagram for the most consequential ones. Ask before posting
 review comments.
+
+## Set up a project
+
+Run `npx statelyai init --yes` from the project folder. It writes or updates
+`statelyai.json` include globs from the machines it finds, sets
+`hooks.afterSync` from the detected formatter, adds the
+`@statelyai/eslint-plugin` recommended config to standard flat ESLint configs
+and `package.json`, and adds `.statelyai/` to `.gitignore`. It is safe to rerun: it only proposes what is
+new. Then do each item it prints under "Left to do", such as installing
+packages or adding the rule to a legacy or workspace-shared ESLint config, and
+rerun init to confirm nothing is left. Do not repeat what it already did.
 
 ## Pairing and imports
 

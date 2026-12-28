@@ -15,6 +15,8 @@ Use this reference when the user asks for a review, refactor guidance, or diagno
 - relational data stored in shapes that make updates inconsistent
 - async lifecycle modeled as disconnected flags
 - setters exposed everywhere without event or transition boundaries
+- effect chains that coordinate business logic
+- server data, client state, and request status maintained in one store without distinct owners
 
 ## Good review output
 

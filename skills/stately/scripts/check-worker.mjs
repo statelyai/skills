@@ -1,8 +1,7 @@
 import { readFile, writeFile } from 'node:fs/promises';
 import { join, basename } from 'node:path';
-import { pathToFileURL } from 'node:url';
 import { inspect } from 'node:util';
-import { check, PINNED_FLAGS } from './engine/run.ts';
+import { check, loadView, PINNED_FLAGS } from './engine/run.ts';
 import { checkView } from './engine/frontends/view.ts';
 import { mergeCorrelatedRegions } from './correlated-regions.mjs';
 import { walk, bugs } from './engine/passes/reach.ts';
@@ -63,14 +62,9 @@ try {
   const engine = JSON.parse(
     await readFile(new URL('./engine/upstream.json', import.meta.url), 'utf8'),
   );
-  const view = checkView(
-    viewPath
-      ? await import(pathToFileURL(viewPath).href)
-      : {
-          title: basename(spec, '.tla'),
-        },
-    inspect,
-  );
+  const view = viewPath
+    ? await loadView(viewPath)
+    : checkView({ title: basename(spec, '.tla') }, inspect);
   process.env.JAVA = toolchain.java;
   process.env.TLA2TOOLS = toolchain.jar;
   const everystate = useEverystate(toolchain.java);

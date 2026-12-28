@@ -36,6 +36,19 @@ function fail(message) {
 const TOKEN =
   /\s*(?:(\d+(?:\.\d+)?)|('(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*")|([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*)|(==|!=|<=|>=|&&|\|\||[-+*/%<>!(),?:]))/y;
 
+const STRING_ESCAPES = {
+  n: '\n',
+  r: '\r',
+  t: '\t',
+  f: '\f',
+  b: '\b',
+  '"': '"',
+  "'": "'",
+  '\\': '\\',
+};
+const decodeStringLiteral = (literal) =>
+  literal.replace(/\\(.)/g, (_escape, key) => STRING_ESCAPES[key] ?? key);
+
 export function parseExpression(source) {
   if (typeof source !== 'string' || !source.trim())
     fail(`empty expression`);
@@ -52,7 +65,7 @@ export function parseExpression(source) {
     position = TOKEN.lastIndex;
     if (match[1] !== undefined) tokens.push({ kind: 'number', value: Number(match[1]) });
     else if (match[2] !== undefined)
-      tokens.push({ kind: 'string', value: match[2].slice(1, -1).replace(/\\(.)/g, '$1') });
+      tokens.push({ kind: 'string', value: decodeStringLiteral(match[2].slice(1, -1)) });
     else if (match[3] !== undefined) {
       const word = match[3];
       if (word === 'true' || word === 'false') tokens.push({ kind: 'bool', value: word === 'true' });
@@ -213,12 +226,39 @@ export function evaluate(ast, scope) {
 // Model normalization. Both inputs become one tree:
 //   node { id, key, path, parentId, type: 'compound'|'parallel'|'atomic'|'final',
 //          initialId, children[], entry[], exit[] }
-//   edge { id, sourceId, targetIds[], eventType, guard, actions[], internal, order }
+//   edge { id, sourceId, targetIds[], eventType, engineEventType, engineMatches,
+//          authoredMatches, guard, actions[], internal, order }
 // ---------------------------------------------------------------------------
 
 // Editor XGraphs name state completion `@statelyai.state.done.<node id>` (legacy
 // `@stately.`); the checker and exporter use the XState event type.
 const canonicalEventType = (eventType) => eventType.replace(/^@stately(?:ai)?\.state\.done\./, 'xstate.done.state.');
+
+// XState v5 lifecycle event types carried their identity in the event name
+// (`xstate.after.<delay>.<state>`); v6 uses one category type plus payload
+// `matches`. The checker still reports the v5-shaped name because that is how
+// editor graphs label these edges, but the XState engine boundary needs the v6
+// pair. A suffixless graph edge still matches the delay without a state id.
+// State completion is not here: stateConfig emits the owning state's exact
+// completion edge as structural onDone and rejects a mismatched one.
+const lifecycleEventParts = (eventType, sourceId) => {
+  if (eventType.startsWith('xstate.after.')) {
+    const suffix = eventType.slice('xstate.after.'.length);
+    const stateSuffix = `.${sourceId}`;
+    const hasStateId = suffix.endsWith(stateSuffix);
+    const delayKey = hasStateId ? suffix.slice(0, -stateSuffix.length) : suffix;
+    return {
+      type: 'xstate.after',
+      matches: {
+        delay: Number.isNaN(Number(delayKey)) ? delayKey : Number(delayKey),
+        ...(hasStateId ? { stateId: sourceId } : {}),
+      },
+    };
+  }
+  const actor = /^xstate\.(done|error|timeout)\.actor\.(.+)$/.exec(eventType) ?? /^xstate\.(snapshot)\.(?!actor$)(.+)$/.exec(eventType);
+  if (actor) return { type: `xstate.${actor[1]}.actor`, matches: { actorId: actor[2] } };
+  return null;
+};
 
 // Built-in actions that enqueue an event change the macrostep; neither engine models them.
 const EVENT_QUEUE_ACTIONS = new Set(['xstate.raise', 'raise']);
@@ -240,8 +280,11 @@ function normalizeXGraph(graph) {
       key: node.data.key,
       parentId: node.parentId ?? null,
       rawType: node.data.type ?? null,
+      routable: node.data.route != null,
       history: node.data.history ?? false,
       initialId: node.data.initialId ?? null,
+      initialInput: node.data.initialInput,
+      initialById: node.data.initialId != null,
       children: [],
       entry: actions(node.data.entry, `node ${node.id} entry`),
       exit: actions(node.data.exit, `node ${node.id} exit`),
@@ -264,6 +307,7 @@ function normalizeXGraph(graph) {
         ? []
         : [edge.targetId, ...(edge.data?.additionalTargetIds ?? [])].filter(Boolean),
     eventType: canonicalEventType(edge.data?.eventType ?? ''),
+    authoredMatches: record(edge.data?.matches) ? edge.data.matches : null,
     guard: edge.data?.guard ?? null,
     actions: actions(edge.data?.actions, `edge ${edge.id}`),
     reenter: edge.data?.transitionType === 'reenter',
@@ -284,13 +328,26 @@ function normalizeXStateConfig(config) {
       typeof item === 'string' ? { type: item } : record(item) ? item : { type: String(item) },
     );
   const walk = (state, id, key, parentId) => {
+    const initialTarget = record(state.initial) ? state.initial.target : state.initial;
+    if (state.id != null && typeof state.id !== 'string') fail(`state ${id} id must be a string`);
+    if (record(state.initial)) {
+      const unsupported = Object.keys(state.initial).filter((key) => !['target', 'input', 'meta', 'description'].includes(key));
+      if (unsupported.length) fail(`initial transition of ${id} uses unsupported ${unsupported.join(', ')}`);
+    }
+    if (state.initial != null && (typeof initialTarget !== 'string' || initialTarget === ''))
+      fail(`initial target of ${id} must be a non-empty string`);
     const node = {
       id,
       key,
       parentId,
       rawType: state.type ?? null,
+      routable: state.route != null,
       history: state.type === 'history' ? state.history ?? 'shallow' : false,
-      initialId: state.initial != null ? `${id}.${state.initial}` : null,
+      initialId: null,
+      initialTarget: state.initial != null ? initialTarget : null,
+      initialInput: record(state.initial) ? state.initial.input : undefined,
+      initialById: typeof initialTarget === 'string' && initialTarget.startsWith('#'),
+      explicitStateId: state.id || null,
       children: [],
       entry: actions(state.entry),
       exit: actions(state.exit),
@@ -307,7 +364,9 @@ function normalizeXStateConfig(config) {
           id: `${id}:${eventType}:${order}`,
           sourceId: id,
           targetIds: targets.map((target) => resolveTarget(target, id, parentId)),
+          byIdTargets: targets.map((target) => (typeof target === 'string' && target.startsWith('#') ? target : null)),
           eventType,
+          authoredMatches: record(transition.matches) ? transition.matches : null,
           guard:
             transition.guard == null
               ? null
@@ -322,11 +381,15 @@ function normalizeXStateConfig(config) {
     };
     for (const [eventType, value] of Object.entries(state.on ?? {})) addEdges(eventType, value);
     if (state.always) addEdges('', state.always);
-    for (const [delay, value] of Object.entries(state.after ?? {})) addEdges(`xstate.after.${delay}`, value);
+    for (const [delay, value] of Object.entries(state.after ?? {})) addEdges(`xstate.after.${delay}.${id}`, value);
     if (state.onDone) addEdges(`xstate.done.state.${id}`, state.onDone);
-    for (const invoke of [].concat(state.invoke ?? [])) {
-      if (invoke.onDone) addEdges(`xstate.done.actor.${invoke.id ?? invoke.src ?? 'actor'}`, invoke.onDone);
-      if (invoke.onError) addEdges(`xstate.error.actor.${invoke.id ?? invoke.src ?? 'actor'}`, invoke.onError);
+    if (state.onTimeout) addEdges(`xstate.timeout.${id}`, state.onTimeout);
+    for (const [invokeIndex, invoke] of [].concat(state.invoke ?? []).entries()) {
+      const actorId = invoke.id ?? `${id}:${invokeIndex}`;
+      if (invoke.onDone) addEdges(`xstate.done.actor.${actorId}`, invoke.onDone);
+      if (invoke.onError) addEdges(`xstate.error.actor.${actorId}`, invoke.onError);
+      if (invoke.onSnapshot) addEdges(`xstate.snapshot.${actorId}`, invoke.onSnapshot);
+      if (invoke.onTimeout) addEdges(`xstate.timeout.actor.${actorId}`, invoke.onTimeout);
     }
   };
   const resolveTarget = (target, sourceId, parentId) => {
@@ -338,10 +401,38 @@ function normalizeXStateConfig(config) {
     if (target.startsWith('.')) return `${sourceId}${target}`;
     return parentId === null ? `${sourceId}.${target}` : `${parentId}.${target}`;
   };
-  const rootId = config.id ?? 'machine';
+  const rootId = config.id || 'machine';
   walk(config, rootId, rootId, null);
-  // `#id` targets referring to custom state ids are rare in configs the skill handles; a
-  // target that is not a known node fails closed below.
+  const xstateIds = new Map();
+  const defaultStateId = (id) => {
+    const path = id === rootId ? '' : id.slice(rootId.length + 1);
+    return config.id ? (path ? `${config.id}.${path}` : config.id) : path;
+  };
+  for (const node of nodes.values()) {
+    const xstateId = node.explicitStateId ?? defaultStateId(node.id);
+    if (xstateIds.has(xstateId)) fail(`duplicate state id ${xstateId}`);
+    xstateIds.set(xstateId, node.id);
+    delete node.explicitStateId;
+  }
+  const resolveStateId = (target) => {
+    const reference = target.slice(1);
+    return reference !== '' && xstateIds.has(reference) ? xstateIds.get(reference) : null;
+  };
+  // `#id` targets name a state id (explicit `id`, or the default dotted path),
+  // like XState; the path guess above only covers the default form.
+  for (const edge of edges) {
+    edge.targetIds = edge.targetIds.map((target, index) => {
+      const byId = edge.byIdTargets[index];
+      return (byId && resolveStateId(byId)) ?? target;
+    });
+    delete edge.byIdTargets;
+  }
+  for (const node of nodes.values()) {
+    if (node.initialTarget === null) continue;
+    node.initialId = node.initialById ? resolveStateId(node.initialTarget) : `${node.id}.${node.initialTarget}`;
+    if (node.initialId === null) fail(`initial ${node.initialTarget} is not a known state ID`);
+    delete node.initialTarget;
+  }
   return finishTree(nodes, edges, config.context ?? {});
 }
 
@@ -362,8 +453,14 @@ function finishTree(nodes, edges, initialContext = {}, implementations = {}) {
     for (const child of node.children) assignPath(child, [...prefix, child.key]);
   };
   assignPath(root, []);
+  const isDescendant = (ancestorId, targetId) => {
+    for (let parentId = nodes.get(targetId)?.parentId; parentId; parentId = nodes.get(parentId)?.parentId)
+      if (parentId === ancestorId) return true;
+    return false;
+  };
   for (const node of nodes.values()) {
     if (node.history) fail(`history states are not supported (${node.id})`);
+    if (node.routable) fail(`routes are not supported (${node.id})`);
     if (node.rawType === 'choice') fail(`choice pseudo-states are not supported (${node.id})`);
     node.type =
       node.rawType === 'parallel'
@@ -375,7 +472,10 @@ function finishTree(nodes, edges, initialContext = {}, implementations = {}) {
             : 'atomic';
     if (node.type === 'compound') {
       if (node.initialId === null) node.initialId = node.children[0].id;
-      if (!node.children.some((child) => child.id === node.initialId))
+      if (!nodes.has(node.initialId)) fail(`initial ${node.initialId} is not a known state`);
+      if (node.initialById) {
+        if (!isDescendant(node.id, node.initialId)) fail(`initial ${node.initialId} is not a descendant of ${node.id}`);
+      } else if (!node.children.some((child) => child.id === node.initialId))
         fail(`initial ${node.initialId} is not a child of ${node.id}`);
     }
   }
@@ -394,6 +494,9 @@ function finishTree(nodes, edges, initialContext = {}, implementations = {}) {
       if (!nodes.has(target)) fail(`edge ${edge.id} has unknown target ${target}`);
     if (edge.eventType === '' || edge.eventType === 'xstate.always' || edge.eventType === 'always')
       edge.eventType = '';
+    const lifecycle = lifecycleEventParts(edge.eventType, edge.sourceId);
+    edge.engineEventType = lifecycle?.type ?? edge.eventType;
+    edge.engineMatches = lifecycle?.matches ?? null;
   }
   const outgoing = new Map();
   for (const edge of [...edges].sort((a, b) => a.order - b.order))
@@ -431,17 +534,33 @@ export function extractExpression(source) {
     .replace(/!==/g, '!=');
   if (/\b(?:context|snapshot|self|system|this|new|function|await|=>)\b|[\[\]{}=](?!=)/.test(body.replace(/[!<>=]=/g, ''))) return null;
   try {
-    return parseExpression(body);
+    const ast = parseExpression(body);
+    // The rules grammar divides integers; JavaScript keeps the fraction.
+    return usesDivision(ast) ? null : ast;
   } catch {
     return null;
   }
 }
 
+const usesDivision = (ast) =>
+  record(ast) && (ast.op === '/' || Object.values(ast).flat().some(usesDivision));
+
+/** Whether action code can assign context or raise an event, by the calls and results XState reads. */
+const changesState = (source) => {
+  // `({ context: ctx }) =>` only reads context, so parameter lists are left out.
+  const code = source.replace(/\(\s*\{[^{}]*\}[^(){}]*\)\s*(?==>|\{)/g, '');
+  return (
+    /\b(?:assign|enqueueActions|raise|choose|pure)\b|\bcontext\s*:/.test(code) ||
+    /(?:\breturn\s*|=>\s*\(\s*)\{\s*(?:[^{}]*,\s*)?context\s*[,}]/.test(code)
+  );
+};
+
 /** `{ key: expr, ... }` object literal bodies (assign objects) reduced to [key, ast] pairs, or null. */
 export function extractAssignments(source) {
   if (typeof source !== 'string') return null;
   let body = source.trim().replace(/;\s*$/, '');
-  body = body.replace(/^(?:\(?\s*(?:\{[^}]*\}|\w+)?\s*(?:,\s*(?:\{[^}]*\}|\w+))*\s*\)?\s*=>\s*)/, '');
+  body = body.replace(/^assign\(([\s\S]*?),?\s*\)$/, '$1').trim();
+  if (!body.startsWith('{')) body = body.replace(/^(?:\(?\s*(?:\{[^}]*\}|\w+)?\s*(?:,\s*(?:\{[^}]*\}|\w+))*\s*\)?\s*=>\s*)/, '');
   const block = body.match(/^\{\s*return\s+([\s\S]*?);?\s*\}$/);
   if (block) body = block[1];
   if (/^\(([\s\S]*)\)$/.test(body)) body = body.slice(1, -1).trim();
@@ -459,18 +578,22 @@ export function extractAssignments(source) {
   parts.push(inner.slice(start));
   for (const part of parts) {
     if (!part.trim()) continue;
-    const match = part.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)\s*:\s*([\s\S]+)$/);
+    const match = part.match(/^\s*(["']?)([A-Za-z_][A-Za-z0-9_]*)\1\s*:\s*([\s\S]+)$/);
     if (!match) return null;
-    const ast = extractExpression(match[2]);
+    const ast = extractExpression(match[3]);
     if (!ast) return null;
-    pairs.push([match[1], ast]);
+    pairs.push([match[2], ast]);
   }
   return pairs.length ? pairs : null;
 }
 
 /** Guard and action expressions found in the model, keyed by name; explicit rules win. */
 export function extractImplementations(model) {
-  const guards = {}, actions = {}, skipped = [];
+  const guards = Object.create(null), actions = Object.create(null), skipped = [];
+  // Actions whose code changes state in a way the rules grammar cannot express.
+  const opaque = (model.opaqueActions = new Set());
+  // Of those, the ones that only assign context.
+  const assigns = new Set();
   const literal = (value) => ({ lit: value });
   for (const item of model.implementations.guards ?? []) {
     const ast = extractExpression(item.code?.body);
@@ -480,7 +603,13 @@ export function extractImplementations(model) {
   for (const item of model.implementations.actions ?? []) {
     const pairs = extractAssignments(item.code?.body);
     if (pairs) actions[item.name ?? item.id] = pairs;
-    else if (item.code?.body) skipped.push(`action ${item.name ?? item.id}`);
+    else if (item.code?.body) {
+      skipped.push(`action ${item.name ?? item.id}`);
+      if (changesState(item.code.body)) {
+        opaque.add(item.name ?? item.id);
+        if (!/\b(?:enqueueActions|raise|choose|pure)\b/.test(item.code.body)) assigns.add(item.name ?? item.id);
+      }
+    }
   }
   for (const edge of model.edges) {
     const guard = edge.guard;
@@ -492,6 +621,12 @@ export function extractImplementations(model) {
   }
   const assignActions = [...model.nodes.values()].flatMap((node) => [...node.entry, ...node.exit]).concat(model.edges.flatMap((edge) => edge.actions));
   for (const action of assignActions) {
+    const code = action?.type === 'xstate.choose' ? JSON.stringify(action.params ?? {}) : action?.params?.code;
+    if (['xstate.expr', 'xstate.enqueue', 'xstate.choose'].includes(action?.type) && typeof code === 'string' && changesState(code)) {
+      action.resolvedType = `inline action ${code.replace(/\s+/g, ' ').slice(0, 60)}`;
+      opaque.add(action.resolvedType);
+      skipped.push(action.resolvedType);
+    }
     if (action?.type !== 'xstate.assign' || !record(action.params)) continue;
     const assignment = record(action.params.assignment) ? action.params.assignment : action.params;
     const pairs = [];
@@ -510,8 +645,12 @@ export function extractImplementations(model) {
       actions[name] = pairs;
     } else skipped.push(`xstate.assign ${JSON.stringify(assignment).slice(0, 60)}`);
   }
-  return { guards, actions, skipped };
+  return { guards, actions, skipped, assigns };
 }
+
+/** Whether an action without expressions may still change context, so skipping it would be unsound. */
+export const isUnresolvedAssignment = (model, name) =>
+  name === 'xstate.assign' || name === 'assign' || name === undefined || Boolean(model.opaqueActions?.has(name));
 
 /**
  * Adds the guards and assignments extracted from the model's inline implementations
@@ -520,12 +659,26 @@ export function extractImplementations(model) {
  */
 export function mergeImplementations(model, rules) {
   const extracted = extractImplementations(model);
+  const named = new Set((model.implementations.actions ?? []).map((item) => item.name ?? item.id));
   for (const [name, ast] of Object.entries(extracted.guards)) rules.guards[name] ??= ast;
   for (const [name, pairs] of Object.entries(extracted.actions)) {
     if (rules.actions[name]) continue;
-    for (const [variable] of pairs) if (!rules.domains[variable]) fail(`extracted action ${name} assigns ${variable}, which has no context domain (declare it in rules.context)`);
-    rules.actions[name] = pairs;
+    const undeclared = pairs.find(([variable]) => !rules.domains[variable]);
+    // Assignments found in named code stay unresolved until the rules file gives
+    // the variable a domain; ones written in the model itself must have one.
+    if (undeclared && !named.has(name)) fail(`extracted action ${name} assigns ${undeclared[0]}, which has no context domain (declare it in rules.context)`);
+    if (undeclared) {
+      model.opaqueActions.add(name);
+      extracted.assigns.add(name);
+    } else rules.actions[name] = pairs;
   }
+  // A named action known to assign context, without an expression, leaves stale values.
+  // That matters only when a rule or guard reads context.
+  const read = new Set();
+  for (const rule of rules.rules) expressionRefs(rule.when, read), expressionRefs(rule.then, read);
+  for (const guard of Object.values(rules.guards)) expressionRefs(guard, read);
+  if (![...read].some((ref) => !ref.startsWith('event.')))
+    for (const name of extracted.assigns) model.opaqueActions.delete(name);
   return extracted;
 }
 
@@ -552,7 +705,7 @@ export function parseRules(input) {
   for (const key of Object.keys(input))
     if (!['context', 'init', 'guards', 'actions', 'events', 'rules', 'bounds', 'fairness', 'assumptions', 'citations'].includes(key))
       fail(`unknown rules key ${key}`);
-  const domains = {};
+  const domains = Object.create(null);
   for (const [name, spec] of Object.entries(input.context ?? {})) {
     if (Array.isArray(spec)) domains[name] = { kind: 'enum', values: spec };
     else if (spec === 'bool' || spec === 'boolean') domains[name] = { kind: 'bool' };
@@ -560,9 +713,9 @@ export function parseRules(input) {
       domains[name] = { kind: 'int', min: spec.min, max: spec.max };
     else fail(`context domain ${name} must be [values], "bool", or {min,max}`);
   }
-  const guards = {};
+  const guards = Object.create(null);
   for (const [name, source] of Object.entries(input.guards ?? {})) guards[name] = parseExpression(source);
-  const actions = {};
+  const actions = Object.create(null);
   for (const [name, assignments] of Object.entries(input.actions ?? {})) {
     if (!record(assignments)) fail(`action ${name} must map variables to expressions`);
     actions[name] = Object.entries(assignments).map(([variable, source]) => {
@@ -570,7 +723,7 @@ export function parseRules(input) {
       return [variable, parseExpression(source)];
     });
   }
-  const events = {};
+  const events = Object.create(null);
   for (const [name, spec] of Object.entries(input.events ?? {})) {
     if (!record(spec) || !Array.isArray(spec.payloads) || !spec.payloads.length)
       fail(`event ${name} needs { payloads: [...] }`);
@@ -579,12 +732,19 @@ export function parseRules(input) {
   const rules = (input.rules ?? []).map((rule, index) => {
     if (!record(rule) || !RULE_KINDS.includes(rule.kind)) fail(`rule ${index} needs kind in ${RULE_KINDS.join('/')}`);
     const id = rule.id ?? `rule_${index}`;
+    const parse = (field, source) => {
+      try {
+        return parseExpression(source);
+      } catch (error) {
+        fail(`rule ${id}: ${field} (${rule.kind}): ${error.message.replace(/^native-check: /, '')}. Name states with in('State.path'), context variables by name, and combine with && || ! == !=`);
+      }
+    };
     const compiled = { id, kind: rule.kind, description: rule.description };
     if (['never', 'initially', 'reachable', 'eventually', 'eventually-always'].includes(rule.kind))
-      compiled.then = parseExpression(rule.when ?? rule.then);
+      compiled.then = parse(rule.kind === 'never' ? 'when' : 'then', rule.when ?? rule.then);
     if (rule.kind === 'leads-to') {
-      compiled.when = parseExpression(rule.when);
-      compiled.then = parseExpression(rule.then);
+      compiled.when = parse('when', rule.when);
+      compiled.then = parse('then', rule.then);
     }
     if (rule.kind === 'no-dead-ends') compiled.allowFinal = rule.allowFinal !== false;
     return compiled;
@@ -841,13 +1001,15 @@ class Engine {
       return askAssumption(`${name}: ${error.message}`);
     }
   }
-  applyActions(actions, context, event, ownerId) {
+  // patch, when given, collects every variable an assignment wrote, so a transition can
+  // return only those: XState merges a transition's context as a shallow patch.
+  applyActions(actions, context, event, ownerId, patch) {
     let next = context;
     for (const action of actions) {
       const name = action?.resolvedType ?? action?.type;
       const assignments = this.rules.actions[name];
       if (!assignments) {
-        if (name === 'xstate.assign' || name === 'assign' || name === undefined) {
+        if (isUnresolvedAssignment(this.model, name)) {
           this.diagnostics.unresolvedActions.add(name ?? '(inline code)');
           this.diagnostics.unresolvedEdges.add(ownerId);
           this.collector.unresolved = true;
@@ -859,6 +1021,7 @@ class Engine {
       for (const [variable, expression] of assignments) {
         try {
           updated[variable] = evaluate(expression, this.scope(this.current, next, event));
+          if (patch) patch[variable] = updated[variable];
         } catch (error) {
           if (!(error instanceof Unresolved)) throw error;
           this.diagnostics.unresolvedActions.add(`${name}: ${error.message}`);
@@ -873,14 +1036,26 @@ class Engine {
   }
   transitionConfig(edge) {
     const target = edge.targetIds.length ? edge.targetIds.map((id) => `#${this.xid.get(id)}`) : undefined;
-    const base = { ...(target ? { target } : {}), reenter: edge.reenter, meta: { edgeId: edge.id } };
+    const matches = { ...(edge.authoredMatches ?? {}), ...(edge.engineMatches ?? {}) };
+    const base = {
+      ...(target ? { target } : {}),
+      reenter: edge.reenter,
+      meta: { edgeId: edge.id },
+      ...(Object.keys(matches).length ? { matches } : {}),
+    };
     if (!edge.guard && !edge.actions.length) return base;
     return {
       ...base,
       to: ({ context, event }) => {
         if (edge.guard && !this.guardHolds(edge, context, event)) return undefined;
-        const next = edge.actions.length ? this.applyActions(edge.actions, context, event, edge.id) : context;
-        return { ...base, ...(next !== context ? { context: next } : {}) };
+        // XState evaluates the transition with the context from before the step and merges
+        // the result after the exit actions, so return only the assigned variables: the full
+        // context would write back stale values over exit actions and other regions' updates.
+        // A variable stays in the patch even when its value is unchanged, so it still wins
+        // over an exit action that assigns it.
+        const patch = {};
+        const next = edge.actions.length ? this.applyActions(edge.actions, context, event, edge.id, patch) : context;
+        return { ...base, ...(next !== context ? { context: patch } : {}) };
       },
     };
   }
@@ -889,7 +1064,16 @@ class Engine {
     if (root) config.context = ({ input }) => input;
     if (node.type === 'parallel') config.type = 'parallel';
     if (node.type === 'final') config.type = 'final';
-    if (node.type === 'compound') config.initial = this.xid.get(node.initialId);
+    if (node.type === 'compound') {
+      const target = this.xid.get(node.initialId);
+      config.initial =
+        node.initialById || node.initialInput !== undefined
+          ? {
+              target: node.initialById ? `#${target}` : target,
+              ...(node.initialInput !== undefined ? { input: node.initialInput } : {}),
+            }
+          : target;
+    }
     if (node.children.length) config.states = Object.fromEntries(node.children.map((child) => [this.xid.get(child.id), this.stateConfig(child)]));
     if (node.entry.length)
       config.entry = ({ context, event }) => {
@@ -901,13 +1085,13 @@ class Engine {
         const next = this.applyActions(node.exit, context, event, node.id);
         return next === context ? undefined : { context: next };
       };
-    const on = {};
+    const on = Object.create(null);
     for (const edge of this.model.outgoing.get(node.id) ?? []) {
       const transition = this.transitionConfig(edge);
       if (edge.eventType === '') (config.always ??= []).push(transition);
       else if (edge.eventType === `xstate.done.state.${node.id}`) (config.onDone ??= []).push(transition);
       else if (edge.eventType.startsWith('xstate.done.state.')) fail(`edge ${edge.id}: a state done event must be handled on that state`);
-      else (on[edge.eventType] ??= []).push(transition);
+      else (on[edge.engineEventType] ??= []).push(transition);
     }
     if (Object.keys(on).length) config.on = on;
     return config;
@@ -966,7 +1150,13 @@ class Engine {
     caseSplit((assume) => {
       this.current = state.configuration;
       this.collector = { unresolved: false, unknownContext: false, wanted: new Set() };
-      const event = { type: eventType, ...(payload ?? {}), ...(Object.keys(assume).length ? { '@assume': assume } : {}) };
+      const lifecycleEdge = this.model.edges.find((edge) => edge.eventType === eventType && edge.engineMatches);
+      const event = {
+        type: lifecycleEdge?.engineEventType ?? eventType,
+        ...(payload ?? {}),
+        ...(lifecycleEdge?.engineMatches ?? {}),
+        ...(Object.keys(assume).length ? { '@assume': assume } : {}),
+      };
       let microsteps;
       try {
         microsteps = this.xstate.getMicrosteps(this.machine, state.snapshot, event);
@@ -978,7 +1168,7 @@ class Engine {
       if (this.collector.wanted.size) return this.collector.wanted;
       const snapshot = microsteps.at(-1)?.[0] ?? state.snapshot;
       const edgeIds = microsteps.flatMap(([, , transitions]) => transitions.map((t) => t.meta?.edgeId).filter(Boolean));
-      if (!edgeIds.length && snapshot === state.snapshot) {
+      if (!edgeIds.length) {
         // Unhandled. Conformance keeps it so a trace can assert the event was ignored.
         if (keepIgnored)
           results.push({ snapshot, configuration: state.configuration, context: state.context, edgeIds, unresolved: this.collector.unresolved, unknownContext: this.collector.unknownContext, assume, ignored: true });
@@ -1137,6 +1327,39 @@ export function prepare({ model: modelInput, rules: rulesInput, xstate, limits }
   return { model, rules, diagnostics, engine, stateReferences, initialContexts, project, extracted };
 }
 
+// Exact `matches` values are finite payload witnesses when the rules file does
+// not declare payloads for that event. Keep a payload-less event too: it is the
+// default event shape and exercises fallback/unmatched behavior.
+const matcherPayloads = (model, eventType) => {
+  const payloads = [];
+  const seen = new Set();
+  // XState compares matcher values with Object.is, so object and function values
+  // dedupe by identity rather than by structure.
+  const objectIds = new WeakMap();
+  let nextObjectId = 0;
+  const exactKey = (value) => {
+    if ((typeof value === 'object' && value !== null) || typeof value === 'function') {
+      if (!objectIds.has(value)) objectIds.set(value, ++nextObjectId);
+      return `ref:${objectIds.get(value)}`;
+    }
+    if (typeof value === 'number' && Number.isNaN(value)) return 'number:NaN';
+    if (Object.is(value, -0)) return 'number:-0';
+    return `${typeof value}:${String(value)}`;
+  };
+  const patternKey = (pattern) =>
+    JSON.stringify(Object.keys(pattern)
+      .sort()
+      .map((key) => [key, exactKey(pattern[key])]));
+  for (const edge of model.edges) {
+    if (edge.eventType !== eventType || !edge.authoredMatches || !Object.keys(edge.authoredMatches).length) continue;
+    const key = patternKey(edge.authoredMatches);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    payloads.push(edge.authoredMatches);
+  }
+  return payloads;
+};
+
 // `clock` lets tests drive the time limits deterministically.
 export function check({ model: modelInput, rules: suppliedRules, modelContent, rulesContent, modelPath = 'model.json', rulesPath = 'rules.json', xstate, limits, clock = () => performance.now() }) {
   const started = clock();
@@ -1200,6 +1423,7 @@ export function check({ model: modelInput, rules: suppliedRules, modelContent, r
     if (!complete) break;
   }
   const eventAlphabet = model.events;
+  const inferredPayloads = new Map(eventAlphabet.map((event) => [event, matcherPayloads(model, event)]));
   const timedOut = () => rules.bounds.timeoutMs && clock() - started > rules.bounds.timeoutMs;
   // Unresolved guards in many parallel regions split one step 2^n ways, so each step gets
   // its own replay budget and the deadline is checked on every replay.
@@ -1236,7 +1460,7 @@ export function check({ model: modelInput, rules: suppliedRules, modelContent, r
     }
     const stepKeys = new Set();
     for (const event of eventAlphabet) {
-      const payloads = rules.events[event] ?? [undefined];
+      const payloads = rules.events[event] ?? [undefined, ...inferredPayloads.get(event)];
       for (const payload of payloads) {
         stepReplays = 0;
         for (const result of engine.step(state, event, payload, { canReplay: canStepReplay })) {
@@ -1273,11 +1497,14 @@ export function check({ model: modelInput, rules: suppliedRules, modelContent, r
     }
   };
   const describe = (state) => ({ state: state.configuration.map((id) => model.nodes.get(id).path.join('.')), ...project(state.context) });
+  // XState's isInFinalState, which it only checks on entering a final state: the machine is done.
+  const inFinal = (node, active) => {
+    if (node.type === 'compound') return node.children.some((child) => child.type === 'final' && active.has(child.id));
+    if (node.type === 'parallel') return node.children.every((child) => inFinal(child, active));
+    return node.type === 'final' && active.has(node.id);
+  };
   const isTerminalFinal = (state) =>
-    state.configuration.every((id) => {
-      const node = model.nodes.get(id);
-      return node.type === 'final' && (node.parentId === model.root.id || node.parentId === null);
-    });
+    state.configuration.some((id) => model.nodes.get(id).type === 'final') && inFinal(model.root, new Set(state.configuration));
   const enabledEvents = (state) => new Set(state.steps.map((step) => step.eventType));
   /** Under per-event weak fairness an infinite loop must not keep an enabled event waiting forever. */
   const fairLoop = (members) => {
@@ -1286,7 +1513,7 @@ export function check({ model: modelInput, rules: suppliedRules, modelContent, r
     for (const id of members) for (const step of byId(id).steps) if (members.has(step.to)) taken.add(step.eventType);
     return rules.fairness.events.every((event) => taken.has(event) || [...members].some((id) => !enabledEvents(byId(id)).has(event)));
   };
-  const shortestPath = (targetPredicate, resolvedOnly = false, from = null) => {
+  const shortestPath = (targetPredicate, resolvedOnly = false, from = null, inside = () => true) => {
     const parent = new Map();
     const queue = (from ?? explored.filter((state) => state.initial).map((state) => state.id)).filter(
       (id) => !(resolvedOnly && from === null && !byId(id).resolvedStart),
@@ -1301,7 +1528,7 @@ export function check({ model: modelInput, rules: suppliedRules, modelContent, r
         return path;
       }
       for (const step of byId(id).steps)
-        if (!parent.has(step.to) && !(resolvedOnly && step.unresolved))
+        if (!parent.has(step.to) && !(resolvedOnly && step.unresolved) && inside(byId(step.to)))
           parent.set(step.to, { from: id, step }), queue.push(step.to);
     }
     return null;
@@ -1327,12 +1554,14 @@ export function check({ model: modelInput, rules: suppliedRules, modelContent, r
   };
   /**
    * Lasso search for liveness: from `startIds` through `inside` states, find a run that
-   * stays inside forever and whose loop satisfies `loopBad`. Returns { path, loopStart,
-   * stutters } with path from an initial state, or null.
+   * stays inside forever and whose loop visits a `bad` state. Returns { path, loopStart,
+   * stutters } with path from one of `startIds`, or null.
    */
-  const lasso = (startIds, inside, loopBad = () => true) => {
+  const lasso = (startIds, inside, bad = () => true) => {
     const region = new Set();
-    const queue = [...startIds].filter((id) => inside(byId(id)));
+    const starts = [...startIds].filter((id) => inside(byId(id)));
+    const pathTo = (target) => shortestPath(target, false, [...starts], inside);
+    const queue = [...starts];
     for (const id of queue) region.add(id);
     while (queue.length) {
       tick();
@@ -1341,17 +1570,17 @@ export function check({ model: modelInput, rules: suppliedRules, modelContent, r
     }
     const reachable = (id) => region.has(id);
     if (rules.fairness.kind === 'none') {
-      const path = shortestPath((state) => reachable(state.id) && !state.boundary && loopBad(new Set([state.id])));
+      const path = pathTo((state) => !state.boundary && bad(state));
       return path && { path, loopStart: path.length - 1, stutters: true, stuck: false };
     }
-    const dead = shortestPath((state) => reachable(state.id) && state.expanded && !state.boundary && !state.steps.length && loopBad(new Set([state.id])));
+    const dead = pathTo((state) => state.expanded && !state.boundary && !state.steps.length && bad(state));
     if (dead) return { path: dead, loopStart: dead.length - 1, stutters: true, stuck: true };
-    const bad = components(byId, [...region], (state) => reachable(state.id) && !state.boundary)
-      .filter((component) => component.nontrivial && loopBad(component.members) && fairLoop(component.members));
+    const candidates = components(byId, [...region], (state) => reachable(state.id) && !state.boundary)
+      .filter((component) => component.nontrivial && [...component.members].some((id) => bad(byId(id))) && fairLoop(component.members));
     let best = null;
-    for (const component of bad) {
+    for (const component of candidates) {
       tick();
-      const prefix = shortestPath((state) => component.members.has(state.id));
+      const prefix = pathTo((state) => component.members.has(state.id) && bad(state));
       if (!prefix || (best && prefix.length >= best.prefix.length)) continue;
       best = { prefix, component };
     }
@@ -1410,6 +1639,11 @@ export function check({ model: modelInput, rules: suppliedRules, modelContent, r
   const stepId = (from, step) => `${from}>${step.to}:${step.event}:${step.edgeIds.join('+')}`;
   const unresolvedNote = () =>
     `unresolved guards/actions: ${[...diagnostics.unresolvedGuards, ...diagnostics.unresolvedActions].join('; ')}`;
+  const unknownVariables = (rule) => {
+    const known = (ref) => ref.startsWith('event.') || explored.every((state) => Object.hasOwn(state.context, ref.split('.')[0]));
+    const names = [...expressionRefs(rule.then, expressionRefs(rule.when))].filter((ref) => !known(ref));
+    return `the predicate references unknown variables in some state${names.length ? `: ${names.join(', ')}. Give each a domain in rules.context and write it without a context. prefix` : ''}`;
+  };
   const undecidable = (expression) => explored.some((state) => evalIn(state, expression) === null);
 
   // Rule evaluation gets its own timeoutMs window so a slow exploration still leaves
@@ -1431,9 +1665,9 @@ export function check({ model: modelInput, rules: suppliedRules, modelContent, r
         const path = certain ?? shortestPath(forbidden);
         if (certain) emit(rule, 'broken', undefined, { path: certain });
         else if (path) emit(rule, 'not-checked', `a path reaches the forbidden condition but crosses ${unresolvedNote()}; it may be spurious`);
-        else if (undecidable(rule.then)) emit(rule, 'not-checked', 'the predicate references unknown variables in some state');
+        else if (undecidable(rule.then)) emit(rule, 'not-checked', unknownVariables(rule));
         else if (!complete) emit(rule, 'not-checked', incompleteReason);
-        else if (underApproximated) emit(rule, 'not-checked', `an unresolved assignment kept a stale value; ${unresolvedNote()}`);
+        else if (underApproximated) emit(rule, 'not-checked', `an unresolved assignment kept a stale value; ${unresolvedNote()}. Give its assignments in rules.actions and the variable a domain in rules.context`);
         else emit(rule, 'holds', anyUnresolved ? `holds under over-approximation of ${unresolvedNote()}` : undefined);
       } else if (rule.kind === 'initially') {
         const initials = explored.filter((state) => state.initial);
@@ -1451,7 +1685,7 @@ export function check({ model: modelInput, rules: suppliedRules, modelContent, r
       } else if (rule.kind === 'reachable') {
         const goal = (state) => evalIn(state, rule.then) === true;
         if (undecidable(rule.then)) {
-          emit(rule, 'not-checked', 'the predicate references unknown variables in some state');
+          emit(rule, 'not-checked', unknownVariables(rule));
           continue;
         }
         const certain = shortestPath(goal, true);
@@ -1477,7 +1711,7 @@ export function check({ model: modelInput, rules: suppliedRules, modelContent, r
           continue;
         }
         if (undecidable(rule.then) || (rule.when && undecidable(rule.when))) {
-          emit(rule, 'not-checked', 'the predicate references unknown variables in some state');
+          emit(rule, 'not-checked', unknownVariables(rule));
           continue;
         }
         const goal = (state) => evalIn(state, rule.then) === true;
@@ -1488,7 +1722,7 @@ export function check({ model: modelInput, rules: suppliedRules, modelContent, r
         const found =
           rule.kind === 'eventually-always'
             ? // <>[]P fails on a run that keeps leaving P: a loop or dead end with some state outside P.
-              lasso(startIds, () => true, (members) => [...members].some((id) => !goal(byId(id))))
+              lasso(startIds, () => true, (state) => !goal(state))
             : lasso(startIds, (state) => !goal(state));
         if (!found) {
           emit(rule, 'holds');
@@ -1606,7 +1840,12 @@ function modelToXGraph(modelInput, model) {
     data: {
       key: node.key,
       ...(node.type === 'parallel' ? { type: 'parallel' } : node.type === 'final' ? { type: 'final' } : {}),
-      ...(node.type === 'compound' ? { initialId: node.initialId } : {}),
+      ...(node.type === 'compound'
+        ? {
+            initialId: node.initialId,
+            ...(node.initialInput !== undefined ? { initialInput: node.initialInput } : {}),
+          }
+        : {}),
     },
   }));
   const edges = model.edges.map((edge) => ({
@@ -1616,6 +1855,7 @@ function modelToXGraph(modelInput, model) {
     data: {
       eventType: edge.eventType || 'xstate.always',
       ...(edge.targetIds.length > 1 ? { additionalTargetIds: edge.targetIds.slice(1) } : {}),
+      ...(edge.authoredMatches ? { matches: edge.authoredMatches } : {}),
       ...(edge.guard ? { guard: edge.guard } : {}),
       ...(edge.actions.length ? { actions: edge.actions } : {}),
       ...(edge.targetIds.length ? {} : { transitionType: 'targetless' }),

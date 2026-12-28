@@ -1,7 +1,7 @@
 # Model-based testing skill
 
 The `model-based-testing` skill teaches coding agents to write model-based tests
-with `@xstate/test` 2.0 beta. The agent models what a user can see and do as an
+with `@statelyai/test` 2.0 beta. The agent models what a user can see and do as an
 XState machine, generates test paths from it, and shows the model and its
 coverage in Stately. It can also replace existing end-to-end tests with model
 tests while tracking each legacy test in a parity ledger, so no assertion is
@@ -53,11 +53,21 @@ node <skill-dir>/scripts/coverage-viewer.mjs --machine <model file>
 The viewer serves the model at `http://127.0.0.1:5173` and colors covered state
 nodes and transitions green and uncovered ones red as tests report runs.
 
+### Watch a run live
+
+```text
+Run the checkout model test and let me watch it in Stately.
+```
+
+The agent turns on the `inspect` option of `@statelyai/test`, so the Stately
+inspector follows each step of the model while the test runs. It is off unless
+you ask for it.
+
 ## Requirements
 
-- `@xstate/test@beta` and `xstate@beta` (`@xstate/test` 2.x requires `xstate`
+- `@statelyai/test@beta` and `xstate@beta` (`@statelyai/test` 2.x requires `xstate`
   6). `fast-check` for property tests.
-- `@statelyai/sdk` for the coverage viewer
+- `@statelyai/sdk` for the coverage viewer and live runs
 - A Stately MCP connection to show models in Stately. In Claude Code, run `/mcp`
   and sign in to `stately`. In Codex, run `codex mcp login stately`.
 

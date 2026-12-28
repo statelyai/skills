@@ -21,7 +21,7 @@ import { readFile, writeFile, mkdir } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
-import { mergeImplementations, normalizeModel, parseRules } from './native-check.mjs';
+import { isUnresolvedAssignment, mergeImplementations, normalizeModel, parseRules } from './native-check.mjs';
 import { analyze, conflictingPair, enteredLater, moduleName } from './native-tla.mjs';
 
 export const EXPORTER_NAME = 'stately-native-lean-export';
@@ -311,12 +311,14 @@ export function exportNativeLean({ model: modelInput, rules: rulesInput, module 
     if (node.type === 'parallel') return node.children.length ? `(${node.children.map((child) => inFinalExpr(confExpr, child)).join(' && ')})` : 'true';
     return node.type === 'final' ? 'true' : 'false';
   };
+  // XState only checks completion on entering a final state, so regions with no final below never finish.
+  const canFinish = (node) => node.type === 'final' || node.type === 'compound' || (node.type === 'parallel' && node.children.some(canFinish));
   const rootFinals = model.root.children.filter((child) => child.type === 'final').map((child) => child.id);
   emit(
     '/-- The machine is done: XState stops it and runs every exit action. -/',
-    `def terminal (cf : Nat) : Bool := ${model.root.type === 'parallel' ? inFinalExpr('cf', model.root) : rootFinals.length ? `((cf &&& ${mask(rootFinals)}) == cf)` : 'false'}`,
-    '/-- Every active state is a final child of the root (the native no-dead-ends exemption). -/',
-    `def terminalFinal (cf : Nat) : Bool := ${rootFinals.length ? `((cf &&& ${mask(rootFinals)}) == cf)` : 'false'}`,
+    `def terminal (cf : Nat) : Bool := ${model.root.type === 'parallel' ? (canFinish(model.root) ? inFinalExpr('cf', model.root) : 'false') : rootFinals.length ? `((cf &&& ${mask(rootFinals)}) == cf)` : 'false'}`,
+    '/-- The machine is done (the native no-dead-ends exemption). -/',
+    'def terminalFinal (cf : Nat) : Bool := terminal cf',
     '',
   );
 
@@ -335,7 +337,7 @@ export function exportNativeLean({ model: modelInput, rules: rulesInput, module 
       const actionName = action?.resolvedType ?? action?.type;
       const assignments = rules.actions[actionName];
       if (!assignments) {
-        if (actionName === 'xstate.assign' || actionName === 'assign' || actionName === undefined)
+        if (isUnresolvedAssignment(model, actionName))
           fail(`${owner}: action ${actionName ?? '(inline code)'} has no expressions in rules.actions; the native checker would leave it unresolved`);
         continue; // named actions without assignments are side effects the checker ignores
       }
@@ -363,28 +365,62 @@ export function exportNativeLean({ model: modelInput, rules: rulesInput, module 
   const entryNodes = shape.docOrder.filter((node) => node.entry.length);
   for (const node of exitNodes) ctxFn(`exit_${fnName.get(node.id)}`, chain(actionBlocks(node.exit, `exit of ${node.id}`, nodeScope)));
   for (const node of entryNodes) ctxFn(`entry_${fnName.get(node.id)}`, chain(actionBlocks(node.entry, `entry of ${node.id}`, nodeScope)));
-  // Only edges that assign; XState replaces the context with each one's result.
+  // Only edges that assign; XState merges each one's result as a shallow patch of the
+  // variables it assigns.
   const actionEdges = [];
+  const assigned = new Map();
   for (const info of shape.edges) {
     const blocks = actionBlocks(info.edge.actions, `edge ${info.edge.id}`, scopeFor(info.edge));
     if (!blocks.length) continue;
     actionEdges.push(info);
+    const variables = new Set();
+    for (const action of info.edge.actions) for (const [variable] of rules.actions[action?.resolvedType ?? action?.type] ?? []) variables.add(name(variable));
+    assigned.set(info.index, [...variables]);
     ctxFn(`act_${info.index}`, chain(blocks));
   }
+  // XState selects a microstep's transitions in state order (active leaves in document
+  // order, each walking up to its first enabled handler), so merge them in source document
+  // order, not edge order: an XGraph can list edges in any order, and when two regions
+  // assign the same variable the later one wins.
+  actionEdges.sort((a, b) => shape.order.get(a.edge.sourceId) - shape.order.get(b.edge.sourceId) || a.index - b.index);
   // `from` is the context each action reads: the running one for entry and exit actions,
-  // the one from before the microstep (c0) for transition actions.
-  const setChain = (fn, setName, items, { params = 'c', from = (input) => input } = {}) => {
+  // the one from before the microstep (c0) for transition actions. `apply` turns the
+  // action's result into the next context (a merge of the assigned variables for edges).
+  const setChain = (fn, setName, items, { params = 'c', from = (input) => input, apply = (result) => result } = {}) => {
     emit(`def ${fn} (${setName} pre : Nat) (${params} : Ctx) (ev : Ev) : Ctx :=`);
     if (!items.length) return emit('  c', '');
-    items.forEach(([bit, call], i) => {
+    items.forEach(([bit, call, key], i) => {
       const input = i === 0 ? 'c' : `c${i}`;
-      emit(`  let c${i + 1} := (if (${setName} &&& ${bit}) != 0 then ${call} pre ${from(input)} ev else ${input})`);
+      emit(`  let c${i + 1} := (if (${setName} &&& ${bit}) != 0 then ${apply(`${call} pre ${from(input)} ev`, input, key)} else ${input})`);
     });
     emit(`  c${items.length}`, '');
   };
   setChain('exitChain', 'exited', exitNodes.map((node) => [mask([node.id]), `exit_${fnName.get(node.id)}`]));
   setChain('entryChain', 'entered', entryNodes.map((node) => [mask([node.id]), `entry_${fnName.get(node.id)}`]));
-  setChain('actChain', 'S', actionEdges.map((info) => [edgeBit(info), `act_${info.index}`]), { params: 'c0 c', from: () => 'c0' });
+  setChain('actChain', 'S', actionEdges.map((info) => [edgeBit(info), `act_${info.index}`, info.index]), {
+    params: 'c0 c',
+    from: () => 'c0',
+    // Each selected edge reads c0, and only the variables it assigns are merged over the
+    // running context, so exit actions and other regions keep the variables it leaves alone.
+    apply: (result, input, index) => `(let r := ${result}; { ${input} with ${assigned.get(index).map((field) => `${field} := r.${field}`).join(', ')} })`,
+  });
+  if (actionEdges.length) {
+    emit(
+      'def actApply (i pre : Nat) (c0 c : Ctx) (ev : Ev) : Ctx :=',
+      '  match i with',
+      ...actionEdges.map(
+        (info) =>
+          `  | ${info.index} => (let r := act_${info.index} pre c0 ev; { c with ${assigned.get(info.index).map((field) => `${field} := r.${field}`).join(', ')} })`,
+      ),
+      '  | _ => c',
+      '',
+      'def actSeq (seq : List Nat) (pre : Nat) (c0 c : Ctx) (ev : Ev) : Ctx :=',
+      '  seq.foldl (fun acc i => actApply i pre c0 acc ev) c',
+      '',
+    );
+  } else {
+    emit('def actSeq (_ : List Nat) (_ : Nat) (_ c : Ctx) (_ : Ev) : Ctx :=', '  c', '');
+  }
   emit(`def assignEdges : Nat := ${actionEdges.reduce((acc, info) => acc | (1n << BigInt(info.index)), 0n)}`, '');
 
   // --- per-edge static sets ------------------------------------------------------------
@@ -455,6 +491,19 @@ export function exportNativeLean({ model: modelInput, rules: rulesInput, module 
     '  let c3 := entryChain entered pre c2 ev',
     '  (cf2, c3, raised entered cf2, cf2 != cf || exited != 0 || entered != 0 || (S &&& assignEdges) != 0)',
     '',
+    '/-- Same microstep for eventless transitions, merging transition patches in XState\'s',
+    '    leaf-walk selection order rather than source document order. -/',
+    'def fireSeq (seq : List Nat) (cf pre : Nat) (c : Ctx) (ev : Ev) : Nat × Ctx × List Nat × Bool :=',
+    '  let S := seq.foldl (fun acc i => acc ||| ((1 : Nat) <<< i)) 0',
+    '  let exited := activeNodes cf &&& unionOver S EdgeSets.exitNodes',
+    '  let entered := unionOver S EdgeSets.enterNodes',
+    '  let cleared := cf &&& unionOver S EdgeSets.exitLeaves',
+    '  let cf2 := (cf - cleared) ||| unionOver S EdgeSets.enterLeaves',
+    '  let c1 := exitChain exited pre c ev',
+    '  let c2 := actSeq seq pre c c1 ev',
+    '  let c3 := entryChain entered pre c2 ev',
+    '  (cf2, c3, raised entered cf2, cf2 != cf || exited != 0 || entered != 0 || (S &&& assignEdges) != 0)',
+    '',
   );
 
   // --- transition selection ------------------------------------------------------------
@@ -499,19 +548,38 @@ export function exportNativeLean({ model: modelInput, rules: rulesInput, module 
   for (const event of model.events) emitTreeSelector(event);
   for (const event of doneEvents) emitTreeSelector(event);
   emit('');
+  const firstEnabledIndex = (candidates, scope) => {
+    let body = '0';
+    for (let i = candidates.length - 1; i >= 0; i--) {
+      const guard = guardExpr(candidates[i].edge, scope);
+      body = guard === 'true' ? `${candidates[i].index}` : `(if ${guard} then ${candidates[i].index} else ${body})`;
+    }
+    return body;
+  };
   const alwaysWalks = [];
-  for (const leaf of shape.docOrder.filter((node) => !node.children.length)) {
+  for (const leaf of shape.docOrder.filter((node) => node.type === 'atomic' || node.type === 'final')) {
     const candidates = [];
     for (let current = leaf; current; current = model.nodes.get(current.parentId)) candidates.push(...edgesOf(current, ''));
     if (!candidates.length) continue;
-    alwaysWalks.push(`(if (cf &&& ${mask([leaf.id])}) != 0 then ${firstEnabled(candidates, { eventType: null })} else 0)`);
+    alwaysWalks.push(`(if (cf &&& ${mask([leaf.id])}) != 0 then ${firstEnabledIndex(candidates, { eventType: null })} else 0)`);
   }
   emit(
-    '/-- Eventless transitions: per active atomic state, walking up, the first enabled one. -/',
-    'def selAlways (cf pre : Nat) (c : Ctx) (ev : Ev) : Nat :=',
-    `  ${alwaysWalks.length ? alwaysWalks.join(' ||| ') : '0'}`,
+    '/-- Eventless transitions in XState selection order (per active atomic state, walking',
+    '    up, the first enabled one, deduplicated by first occurrence). -/',
+    'def addUnique (xs : List Nat) (e : Nat) : List Nat :=',
+    '  if e == 0 || xs.contains e then xs else xs ++ [e]',
     '',
+    'def selAlways (cf pre : Nat) (c : Ctx) (ev : Ev) : List Nat :=',
   );
+  if (!alwaysWalks.length) {
+    emit('  []', '');
+  } else {
+    alwaysWalks.forEach((expr, i) => {
+      const prev = i === 0 ? '[]' : `s${i}`;
+      emit(`  let s${i + 1} := addUnique ${prev} ${expr}`);
+    });
+    emit(`  s${alwaysWalks.length}`, '');
+  }
   const dispatch = (subject, cases) => cases.reduceRight((rest, [test, body]) => `if ${subject} == ${test} then ${body} else ${rest}`, '0');
   emit(
     'def selQueue (d cf pre : Nat) (c : Ctx) (ev : Ev) : Nat :=',
@@ -542,9 +610,9 @@ export function exportNativeLean({ model: modelInput, rules: rulesInput, module 
     '  | n + 1, cf, c, pre, ev, q, sel =>',
     '    if terminal cf then some (cf, exitChain (activeNodes cf) pre c ev)',
     '    else',
-    '      let A := if sel then selAlways cf pre c ev else 0',
-    '      if A != 0 then',
-    '        let r := fire A cf pre c ev',
+    '      let A := if sel then selAlways cf pre c ev else []',
+    '      if !A.isEmpty then',
+    '        let r := fireSeq A cf pre c ev',
     '        settle n r.1 r.2.1 pre ev (q ++ r.2.2.1) r.2.2.2',
     '      else',
     '        match q with',
@@ -583,7 +651,7 @@ export function exportNativeLean({ model: modelInput, rules: rulesInput, module 
     '  if terminal s.conf then Step.ignored',
     '  else',
     '    let S := select s.conf s.conf s.ctx ev',
-    '    if S == 0 && selAlways s.conf s.conf s.ctx ev == 0 then Step.ignored',
+    '    if S == 0 && (selAlways s.conf s.conf s.ctx ev).isEmpty then Step.ignored',
     '    else',
     '      let r : Nat × Ctx × List Nat := if S == 0 then (s.conf, s.ctx, []) else',
     '        let f := fire S s.conf s.conf s.ctx ev',
