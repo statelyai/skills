@@ -578,6 +578,12 @@ var IF_THEN_ELSE_PARAMS = {
 var CONTAINS_MESSAGE = "Array must contain the required number of matching items";
 var CONTAINS_PARAMS = { jsonSchemaKeyword: "contains" };
 
+// packages/graph-tools/src/dependenciesSchema.ts
+var DEPENDENCIES_MESSAGE = "Object properties must satisfy their dependencies";
+var DEPENDENCIES_PARAMS = {
+  jsonSchemaKeyword: "dependencies"
+};
+
 // packages/graph-tools/src/codeExpression.ts
 function isCodeExpression(value) {
   return Boolean(
@@ -945,7 +951,7 @@ function jsonSchemaToZod(schema) {
 function jsonSchemaToZodExclusion(schema) {
   return jsonSchemaToZodWithPurpose(schema, "validation");
 }
-function jsonSchemaToZodWithPurpose(schema, purpose, includePatternProperties = true) {
+function jsonSchemaToZodWithPurpose(schema, purpose, includePatternProperties = true, dependencyEventType) {
   if (schema === false) return "z.never()";
   if (schema === true || schema === void 0 || schema === null) {
     return "z.unknown()";
@@ -959,6 +965,12 @@ function jsonSchemaToZodWithPurpose(schema, purpose, includePatternProperties = 
   result = applyPropertyCountConstraints(result, schema, purpose);
   result = applyUniqueItemsConstraint(result, schema);
   result = applyContainsConstraint(result, schema);
+  result = applyDependenciesConstraint(
+    result,
+    schema,
+    purpose,
+    dependencyEventType
+  );
   result = applyNotConstraint(result, schema);
   result = applyConditionalConstraint(result, schema);
   if (purpose === "runtime" && schema.default !== void 0) {
@@ -968,7 +980,13 @@ function jsonSchemaToZodWithPurpose(schema, purpose, includePatternProperties = 
 }
 function zodCompositionSiblings(schema) {
   const siblings = getCompositionSiblings(schema);
-  if (siblings) return siblings;
+  if (siblings) {
+    const result = { ...siblings };
+    delete result.dependencies;
+    delete result.dependentRequired;
+    delete result.dependentSchemas;
+    return result;
+  }
   if (schema.type !== void 0 || Object.keys(schema.patternProperties ?? {}).length > 0) {
     return void 0;
   }
@@ -987,6 +1005,9 @@ function zodCompositionSiblings(schema) {
     "contains",
     "minContains",
     "maxContains",
+    "dependencies",
+    "dependentRequired",
+    "dependentSchemas",
     "title",
     "description",
     "patternProperties"
@@ -1063,6 +1084,9 @@ function schemaToZodWithoutDefault(schema, purpose, includePatternProperties = t
     delete schemaWithoutDefault.contains;
     delete schemaWithoutDefault.minContains;
     delete schemaWithoutDefault.maxContains;
+    delete schemaWithoutDefault.dependencies;
+    delete schemaWithoutDefault.dependentRequired;
+    delete schemaWithoutDefault.dependentSchemas;
     delete schemaWithoutDefault.not;
     return unionToZod(
       schema.type.map((type) => ({ ...schemaWithoutDefault, type })),
@@ -1282,6 +1306,9 @@ function withoutObjectApplicators(definition) {
   delete result.patternProperties;
   delete result.additionalProperties;
   delete result.required;
+  delete result.dependencies;
+  delete result.dependentRequired;
+  delete result.dependentSchemas;
   for (const key of ["not", "if", "then", "else"]) {
     const value = result[key];
     if (typeof value === "object" && value !== null) {
@@ -1678,6 +1705,115 @@ function requiredRefinement(required) {
   ${requiredKeys}.every((key) => Object.prototype.hasOwnProperty.call(value, key))
 `;
 }
+function isDependencyKeyArray(value) {
+  return Array.isArray(value) && value.every((key) => typeof key === "string");
+}
+function isDependencySchemaDefinition(value) {
+  return typeof value === "boolean" || typeof value === "object" && value !== null && !Array.isArray(value);
+}
+function dependencyEntriesFor(value, keyword) {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return null;
+  }
+  const entries = [];
+  for (const [trigger, dependency] of Object.entries(value)) {
+    if ((keyword === "dependencies" || keyword === "dependentRequired") && isDependencyKeyArray(dependency)) {
+      entries.push([trigger, [...dependency]]);
+    } else if (keyword !== "dependentRequired" && isDependencySchemaDefinition(dependency)) {
+      entries.push([trigger, dependency]);
+    }
+  }
+  return entries;
+}
+function dependencyMetadataMap(entries) {
+  const result = {};
+  for (const [trigger, dependency] of entries) {
+    Object.defineProperty(result, trigger, {
+      value: dependency,
+      enumerable: true,
+      configurable: true,
+      writable: true
+    });
+  }
+  return result;
+}
+function applyDependenciesConstraint(result, schema, purpose, dependencyEventType) {
+  const dependentSchema = schema;
+  const dependenciesEntries = dependencyEntriesFor(
+    schema.dependencies,
+    "dependencies"
+  );
+  const dependentRequiredEntries = dependencyEntriesFor(
+    dependentSchema.dependentRequired,
+    "dependentRequired"
+  );
+  const dependentSchemasEntries = dependencyEntriesFor(
+    dependentSchema.dependentSchemas,
+    "dependentSchemas"
+  );
+  if (dependenciesEntries === null && dependentRequiredEntries === null && dependentSchemasEntries === null) {
+    return result;
+  }
+  const dependencyEntries = [
+    ...dependenciesEntries ?? [],
+    ...dependentRequiredEntries ?? [],
+    ...dependentSchemasEntries ?? []
+  ];
+  if (purpose === "validation" && schema.type === void 0 && TYPE_DEPENDENT_VALIDATION_KEYS.object.some(
+    (key) => schema[key] !== void 0
+  )) {
+    return result;
+  }
+  const inputName = dependencyEventType === void 0 ? "value" : "instance";
+  const checks = [];
+  for (const [trigger, dependency] of dependencyEntries) {
+    const triggerCheck = `Object.prototype.hasOwnProperty.call(${inputName}, ${serializeJS(trigger)})`;
+    if (Array.isArray(dependency)) {
+      const requiredKeys = `[${dependency.map((key) => serializeJS(key)).join(", ")}]`;
+      checks.push(
+        `    if (${triggerCheck} && !${requiredKeys}.every((key) => Object.prototype.hasOwnProperty.call(${inputName}, key))) return false;`
+      );
+    } else {
+      checks.push(
+        `    if (${triggerCheck} && !(${definitionToZod(dependency, "validation")}).safeParse(${inputName}).success) return false;`
+      );
+    }
+  }
+  const params = serializeJS(
+    {
+      ...DEPENDENCIES_PARAMS,
+      ...dependenciesEntries === null ? {} : {
+        dependencies: raw(
+          serializeJSONValue(dependencyMetadataMap(dependenciesEntries))
+        )
+      },
+      ...dependentRequiredEntries === null ? {} : {
+        dependentRequired: raw(
+          serializeJSONValue(dependencyMetadataMap(dependentRequiredEntries))
+        )
+      },
+      ...dependentSchemasEntries === null ? {} : {
+        dependentSchemas: raw(
+          serializeJSONValue(dependencyMetadataMap(dependentSchemasEntries))
+        )
+      }
+    },
+    4
+  );
+  const instanceDeclaration = dependencyEventType === void 0 ? "" : `    const instance = value !== null && typeof value === 'object' && !Array.isArray(value) ? { ...value, type: ${serializeJS(dependencyEventType)} } : value;
+`;
+  return `z.unknown().refine(
+  (value) => {
+${instanceDeclaration}    if (${inputName} === null || typeof ${inputName} !== 'object' || Array.isArray(${inputName})) return true;
+${checks.join("\n")}
+    return true;
+  },
+  {
+    message: ${serializeJS(DEPENDENCIES_MESSAGE)},
+    params: ${params},
+  },
+).pipe(${result})`;
+}
 function applyNotConstraint(result, schema) {
   if (schema.not === void 0 || schema.not === false) return result;
   if (schema.not === true) return "z.never()";
@@ -1819,6 +1955,9 @@ function literalAndSiblingValidationToZod(schema, includePatternProperties) {
   delete siblings.contains;
   delete siblings.minContains;
   delete siblings.maxContains;
+  delete siblings.dependencies;
+  delete siblings.dependentRequired;
+  delete siblings.dependentSchemas;
   delete siblings.minProperties;
   delete siblings.maxProperties;
   if (Object.keys(siblings).some(
@@ -1886,7 +2025,14 @@ var TYPE_DEPENDENT_VALIDATION_KEYS = {
     "exclusiveMaximum",
     "multipleOf"
   ],
-  object: ["properties", "patternProperties", "additionalProperties"],
+  object: [
+    "properties",
+    "patternProperties",
+    "additionalProperties",
+    "dependencies",
+    "dependentRequired",
+    "dependentSchemas"
+  ],
   string: ["minLength", "maxLength", "pattern", "format"]
 };
 var OTHER_TYPE_CHECKS = {
@@ -3064,6 +3210,363 @@ function containsPipeSchema(value, bindings, imports, requireObject) {
   if (typeof base === "boolean") return containsKeywords;
   return { ...base, ...containsKeywords };
 }
+function dependencyHasOwnPropertyAccess(expression, inputName) {
+  const call = unwrapExpression2(expression);
+  if (!import_typescript3.default.isCallExpression(call) || call.arguments.length !== 2) return null;
+  const callProperty = unwrapExpression2(call.expression);
+  if (!import_typescript3.default.isPropertyAccessExpression(callProperty) || callProperty.name.text !== "call") {
+    return null;
+  }
+  const hasOwnProperty = unwrapExpression2(callProperty.expression);
+  if (!import_typescript3.default.isPropertyAccessExpression(hasOwnProperty) || hasOwnProperty.name.text !== "hasOwnProperty") {
+    return null;
+  }
+  const prototype = unwrapExpression2(hasOwnProperty.expression);
+  if (!import_typescript3.default.isPropertyAccessExpression(prototype) || prototype.name.text !== "prototype") {
+    return null;
+  }
+  const objectExpression = unwrapExpression2(prototype.expression);
+  if (!import_typescript3.default.isIdentifier(objectExpression) || objectExpression.text !== "Object") {
+    return null;
+  }
+  const input = unwrapExpression2(call.arguments[0]);
+  if (!import_typescript3.default.isIdentifier(input) || input.text !== inputName) return null;
+  const key = unwrapExpression2(call.arguments[1]);
+  if (import_typescript3.default.isStringLiteral(key) || import_typescript3.default.isNoSubstitutionTemplateLiteral(key)) {
+    return { kind: "literal", key: key.text };
+  }
+  if (import_typescript3.default.isIdentifier(key)) return { kind: "parameter", name: key.text };
+  return null;
+}
+function isReturnBoolean(statement, value) {
+  if (!import_typescript3.default.isReturnStatement(statement) || !statement.expression) return false;
+  return statement.expression.kind === (value ? import_typescript3.default.SyntaxKind.TrueKeyword : import_typescript3.default.SyntaxKind.FalseKeyword);
+}
+function dependencyRequiredKeys(expression, inputName) {
+  const negated = unwrapExpression2(expression);
+  if (!import_typescript3.default.isPrefixUnaryExpression(negated) || negated.operator !== import_typescript3.default.SyntaxKind.ExclamationToken) {
+    return null;
+  }
+  const everyCall = unwrapExpression2(negated.operand);
+  if (!import_typescript3.default.isCallExpression(everyCall) || !import_typescript3.default.isPropertyAccessExpression(everyCall.expression) || everyCall.expression.name.text !== "every" || everyCall.arguments.length !== 1) {
+    return null;
+  }
+  const required = jsonLiteralExpressionToValue(
+    unwrapExpression2(everyCall.expression.expression)
+  );
+  if (!isStringArray(required)) return null;
+  const callback = unwrapExpression2(everyCall.arguments[0]);
+  if (!import_typescript3.default.isArrowFunction(callback) || callback.parameters.length !== 1 || import_typescript3.default.isBlock(callback.body)) {
+    return null;
+  }
+  const parameter = callback.parameters[0];
+  if (!parameter || !import_typescript3.default.isIdentifier(parameter.name)) return null;
+  const access = dependencyHasOwnPropertyAccess(callback.body, inputName);
+  if (access?.kind !== "parameter" || access.name !== parameter.name.text) {
+    return null;
+  }
+  return [...required];
+}
+function dependencyIfStatementEntry(statement, inputName) {
+  if (!import_typescript3.default.isIfStatement(statement) || statement.elseStatement) return null;
+  if (!isReturnBoolean(statement.thenStatement, false)) return null;
+  const condition = unwrapExpression2(statement.expression);
+  if (!import_typescript3.default.isBinaryExpression(condition) || condition.operatorToken.kind !== import_typescript3.default.SyntaxKind.AmpersandAmpersandToken) {
+    return null;
+  }
+  const triggerAccess = dependencyHasOwnPropertyAccess(
+    condition.left,
+    inputName
+  );
+  if (triggerAccess?.kind !== "literal") return null;
+  const required = dependencyRequiredKeys(condition.right, inputName);
+  if (required) return { trigger: triggerAccess.key, required };
+  const negated = unwrapExpression2(condition.right);
+  if (import_typescript3.default.isPrefixUnaryExpression(negated) && negated.operator === import_typescript3.default.SyntaxKind.ExclamationToken) {
+    const schemaExpression = inputSafeParseSchemaExpression(
+      negated.operand,
+      inputName
+    );
+    if (schemaExpression) {
+      return { trigger: triggerAccess.key, schemaExpression };
+    }
+  }
+  return null;
+}
+function isDependencyObjectGuard(expression, inputName) {
+  return canonicalizeSchemaExpressionNode(expression) === canonicalizeSchemaExpressionText(
+    `${inputName} === null || typeof ${inputName} !== 'object' || Array.isArray(${inputName})`
+  );
+}
+function dependencyInstanceOverrideName(statement, inputName) {
+  if (!import_typescript3.default.isVariableStatement(statement)) return null;
+  const declarations = statement.declarationList.declarations;
+  if (declarations.length !== 1) return null;
+  const declaration = declarations[0];
+  if (!import_typescript3.default.isIdentifier(declaration.name) || !declaration.initializer) {
+    return null;
+  }
+  const initializer = unwrapExpression2(declaration.initializer);
+  if (!import_typescript3.default.isConditionalExpression(initializer) || canonicalizeSchemaExpressionNode(initializer.condition) !== canonicalizeSchemaExpressionText(
+    `${inputName} !== null && typeof ${inputName} === 'object' && !Array.isArray(${inputName})`
+  )) {
+    return null;
+  }
+  const whenTrue = unwrapExpression2(initializer.whenTrue);
+  if (!import_typescript3.default.isObjectLiteralExpression(whenTrue) || whenTrue.properties.length !== 2) {
+    return null;
+  }
+  const [spread, typeProperty] = whenTrue.properties;
+  const spreadExpression = spread && import_typescript3.default.isSpreadAssignment(spread) ? unwrapExpression2(spread.expression) : null;
+  if (!spreadExpression || !import_typescript3.default.isIdentifier(spreadExpression) || spreadExpression.text !== inputName || !typeProperty || !import_typescript3.default.isPropertyAssignment(typeProperty) || import_typescript3.default.isComputedPropertyName(typeProperty.name) || typeProperty.name.text !== "type" || !import_typescript3.default.isStringLiteral(unwrapExpression2(typeProperty.initializer))) {
+    return null;
+  }
+  const whenFalse = unwrapExpression2(initializer.whenFalse);
+  if (!import_typescript3.default.isIdentifier(whenFalse) || whenFalse.text !== inputName) return null;
+  return declaration.name.text;
+}
+function dependencyRefinementEntries(refinement) {
+  const arrow = unwrapExpression2(refinement);
+  if (!import_typescript3.default.isArrowFunction(arrow) || arrow.parameters.length !== 1) return null;
+  const parameter = arrow.parameters[0];
+  if (!parameter || !import_typescript3.default.isIdentifier(parameter.name) || !import_typescript3.default.isBlock(arrow.body)) {
+    return null;
+  }
+  const statements = [...arrow.body.statements];
+  let inputName = parameter.name.text;
+  let firstIndex = 0;
+  const overrideName = statements.length > 0 ? dependencyInstanceOverrideName(statements[0], inputName) : null;
+  if (overrideName) {
+    inputName = overrideName;
+    firstIndex = 1;
+  }
+  if (statements.length < firstIndex + 2) return null;
+  const first = statements[firstIndex];
+  if (!import_typescript3.default.isIfStatement(first) || first.elseStatement || !isReturnBoolean(first.thenStatement, true) || !isDependencyObjectGuard(first.expression, inputName)) {
+    return null;
+  }
+  if (!isReturnBoolean(statements.at(-1), true)) return null;
+  const entries = [];
+  for (const statement of statements.slice(firstIndex + 1, -1)) {
+    const entry = dependencyIfStatementEntry(statement, inputName);
+    if (!entry) return null;
+    entries.push(entry);
+  }
+  return entries;
+}
+function dependencyMapMetadata(params, key) {
+  const expression = objectLiteralProperty(params, key);
+  if (!expression) return { present: false };
+  const value = jsonLiteralExpressionToValue(expression);
+  if (typeof value === "object" && value !== null && !Array.isArray(value)) {
+    return { present: true, map: value };
+  }
+  return null;
+}
+function isStringArray(value) {
+  return Array.isArray(value) && value.every((key) => typeof key === "string");
+}
+function isDependencySchemaValue(value) {
+  return typeof value === "boolean" || typeof value === "object" && value !== null && !Array.isArray(value);
+}
+function dependencyMetadataEntries(params) {
+  const metadata = {
+    dependencies: dependencyMapMetadata(params, "dependencies"),
+    dependentRequired: dependencyMapMetadata(params, "dependentRequired"),
+    dependentSchemas: dependencyMapMetadata(params, "dependentSchemas")
+  };
+  if (!metadata.dependencies || !metadata.dependentRequired || !metadata.dependentSchemas || !metadata.dependencies.present && !metadata.dependentRequired.present && !metadata.dependentSchemas.present) {
+    return null;
+  }
+  const entries = [];
+  if (metadata.dependencies.present) {
+    for (const [trigger, dependency] of Object.entries(
+      metadata.dependencies.map ?? {}
+    )) {
+      if (isStringArray(dependency)) {
+        entries.push({
+          keyword: "dependencies",
+          trigger,
+          dependency: [...dependency]
+        });
+      } else if (isDependencySchemaValue(dependency)) {
+        entries.push({
+          keyword: "dependencies",
+          trigger,
+          dependency
+        });
+      } else {
+        return null;
+      }
+    }
+  }
+  if (metadata.dependentRequired.present) {
+    for (const [trigger, required] of Object.entries(
+      metadata.dependentRequired.map ?? {}
+    )) {
+      if (!isStringArray(required)) return null;
+      entries.push({
+        keyword: "dependentRequired",
+        trigger,
+        dependency: [...required]
+      });
+    }
+  }
+  if (metadata.dependentSchemas.present) {
+    for (const [trigger, dependency] of Object.entries(
+      metadata.dependentSchemas.map ?? {}
+    )) {
+      if (!isDependencySchemaValue(dependency)) return null;
+      entries.push({
+        keyword: "dependentSchemas",
+        trigger,
+        dependency
+      });
+    }
+  }
+  return {
+    entries,
+    present: {
+      dependencies: metadata.dependencies.present,
+      dependentRequired: metadata.dependentRequired.present,
+      dependentSchemas: metadata.dependentSchemas.present
+    }
+  };
+}
+function mergeDependencyKeyArrays(first, second) {
+  return [.../* @__PURE__ */ new Set([...first, ...second])];
+}
+function dependencyValueAsSchema(value) {
+  return Array.isArray(value) ? { required: value } : value;
+}
+function mergeDependencySchemaValues(first, second) {
+  if (first === false || second === false) return false;
+  if (first === true) return second;
+  if (second === true) return first;
+  return { allOf: [first, second] };
+}
+function mergeDependencyValues(first, second) {
+  if (Array.isArray(first) && Array.isArray(second)) {
+    return mergeDependencyKeyArrays(first, second);
+  }
+  return mergeDependencySchemaValues(
+    dependencyValueAsSchema(first),
+    dependencyValueAsSchema(second)
+  );
+}
+function setMergedDependencyValue(target, trigger, value) {
+  const merged = Object.prototype.hasOwnProperty.call(target, trigger) ? mergeDependencyValues(target[trigger], value) : value;
+  setOwnProperty(target, trigger, merged);
+}
+function setMergedDependencySchema(target, trigger, value) {
+  const merged = Object.prototype.hasOwnProperty.call(target, trigger) ? mergeDependencySchemaValues(target[trigger], value) : value;
+  setOwnProperty(target, trigger, merged);
+}
+function setMergedDependencyKeys(target, trigger, value) {
+  const merged = Object.prototype.hasOwnProperty.call(target, trigger) ? mergeDependencyKeyArrays(target[trigger], value) : value;
+  setOwnProperty(target, trigger, merged);
+}
+function dependenciesPipeSchema(value, bindings, imports, requireObject) {
+  if (value.arguments.length !== 1) return null;
+  if (!import_typescript3.default.isPropertyAccessExpression(value.expression)) return null;
+  const refinementCall = unwrapExpression2(value.expression.expression);
+  if (!import_typescript3.default.isCallExpression(refinementCall) || !import_typescript3.default.isPropertyAccessExpression(refinementCall.expression) || refinementCall.expression.name.text !== "refine" || refinementCall.arguments.length !== 2) {
+    return null;
+  }
+  const refinement = refinementCall.arguments[0];
+  const options = refinementCall.arguments[1];
+  if (!refinement || !options) return null;
+  const entries = dependencyRefinementEntries(refinement);
+  if (!entries) return null;
+  const optionsObject = unwrapExpression2(options);
+  if (objectLiteralStringProperty(optionsObject, "message") !== DEPENDENCIES_MESSAGE) {
+    return null;
+  }
+  const params = objectLiteralProperty(optionsObject, "params");
+  if (!params || objectLiteralStringProperty(params, "jsonSchemaKeyword") !== DEPENDENCIES_PARAMS.jsonSchemaKeyword) {
+    return null;
+  }
+  const metadata = dependencyMetadataEntries(params);
+  if (!metadata || metadata.entries.length !== entries.length) {
+    return null;
+  }
+  const dependencyKeywords = {
+    ...metadata.present.dependencies ? { dependencies: {} } : {},
+    ...metadata.present.dependentRequired ? { dependentRequired: {} } : {},
+    ...metadata.present.dependentSchemas ? { dependentSchemas: {} } : {}
+  };
+  for (const [index, metadataEntry] of metadata.entries.entries()) {
+    const entry = entries[index];
+    if (Array.isArray(metadataEntry.dependency)) {
+      if (!entry.required) return null;
+      if (metadataEntry.keyword === "dependencies") {
+        dependencyKeywords.dependencies ??= {};
+        setMergedDependencyValue(
+          dependencyKeywords.dependencies,
+          entry.trigger,
+          entry.required
+        );
+      } else if (metadataEntry.keyword === "dependentRequired") {
+        dependencyKeywords.dependentRequired ??= {};
+        setMergedDependencyKeys(
+          dependencyKeywords.dependentRequired,
+          entry.trigger,
+          entry.required
+        );
+      } else {
+        return null;
+      }
+      continue;
+    }
+    if (!entry.schemaExpression) return null;
+    if (metadataEntry.keyword !== "dependencies" && metadataEntry.keyword !== "dependentSchemas") {
+      return null;
+    }
+    const metadataHint = typeof metadataEntry.dependency === "object" && metadataEntry.dependency !== null ? metadataEntry.dependency : void 0;
+    const parsedSchema = schemaExpressionToValue(
+      entry.schemaExpression,
+      bindings,
+      imports,
+      false,
+      metadataHint
+    );
+    if (parsedSchema === null) return null;
+    const dependency = mergeTypelessUnion(parsedSchema, "validation");
+    if (metadataEntry.keyword === "dependencies") {
+      dependencyKeywords.dependencies ??= {};
+      setMergedDependencyValue(
+        dependencyKeywords.dependencies,
+        entry.trigger,
+        dependency
+      );
+    } else {
+      dependencyKeywords.dependentSchemas ??= {};
+      setMergedDependencySchema(
+        dependencyKeywords.dependentSchemas,
+        entry.trigger,
+        dependency
+      );
+    }
+  }
+  const unknownSchema = schemaExpressionToValue(
+    refinementCall.expression.expression,
+    bindings,
+    imports
+  );
+  if (unknownSchema !== true) return null;
+  const schema = schemaExpressionToValue(
+    value.arguments[0],
+    bindings,
+    imports,
+    requireObject
+  );
+  if (schema === null) return null;
+  if (schema === false) return false;
+  if (schema === true) return dependencyKeywords;
+  const { required, ...rest } = schema;
+  const base = Array.isArray(required) && required.length === 0 ? rest : schema;
+  return { ...base, ...dependencyKeywords };
+}
 function uniqueItemsPipeSchema(value, bindings, imports, requireObject) {
   if (value.arguments.length !== 1) return null;
   if (!import_typescript3.default.isPropertyAccessExpression(value.expression)) return null;
@@ -3433,6 +3936,13 @@ function schemaExpressionToValue(node, bindings, imports, requireObject = false,
         requireObject
       );
       if (containsSchema !== null) return containsSchema;
+      const dependenciesSchema = dependenciesPipeSchema(
+        value,
+        bindings,
+        imports,
+        requireObject
+      );
+      if (dependenciesSchema !== null) return dependenciesSchema;
       const objectKeywordSchema = requireObject ? null : objectKeywordPipeSchema(value, bindings, imports);
       if (objectKeywordSchema !== null) return objectKeywordSchema;
       const uniqueItemsSchema = uniqueItemsPipeSchema(
