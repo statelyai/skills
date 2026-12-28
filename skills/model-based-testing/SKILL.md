@@ -1,6 +1,6 @@
 ---
 name: model-based-testing
-description: Write model-based tests with @xstate/test 2.0 beta, replace end-to-end tests with model-based tests without losing coverage, and visualize the model in Stately. Use for model-based testing, @xstate/test, generating tests from a state machine, testing every path, replacing Playwright, Cypress, Vitest, or Jest end-to-end tests with a model, coverage parity, or migrating from @xstate/test 0.x or 1.0 beta.
+description: Write model-based tests with @statelyai/test 2.0 beta, replace end-to-end tests with model-based tests without losing coverage, and visualize the model in Stately. Use for model-based testing, @statelyai/test (formerly @xstate/test), watching a model test run live, generating tests from a state machine, testing every path, replacing Playwright, Cypress, Vitest, or Jest end-to-end tests with a model, coverage parity, or migrating from @xstate/test.
 ---
 
 # Model-based testing
@@ -15,25 +15,25 @@ Rules:
 
 ## Set up
 
-1. `@xstate/test` 2.x requires `xstate` 6. With no `xstate`, propose
-   `@xstate/test@beta xstate@beta fast-check` as dev dependencies and say they
+1. `@statelyai/test` 2.x requires `xstate` 6. With no `xstate`, propose
+   `@statelyai/test@beta xstate@beta fast-check` as dev dependencies and say they
    are betas. With `xstate` 5, ask before upgrading, or put the model tests in
    a separate workspace package with `xstate@beta`.
-2. Read `node_modules/@xstate/test/README.md` (API) and
+2. Read `node_modules/@statelyai/test/README.md` (API) and
    `node_modules/xstate/docs/model-based-testing.md`. Write the machine in v6
    syntax (`node_modules/xstate/docs/agents.md` or the `xstate-v6` skill). If
    the packages are not installed, read the tarballs:
 
    ```sh
-   dir=$(mktemp -d) && cd "$dir" && npm pack @xstate/test@beta xstate@beta && for f in *.tgz; do mkdir "${f%.tgz}" && tar xzf "$f" -C "${f%.tgz}"; done
+   dir=$(mktemp -d) && cd "$dir" && npm pack @statelyai/test@beta xstate@beta && for f in *.tgz; do mkdir "${f%.tgz}" && tar xzf "$f" -C "${f%.tgz}"; done
    ```
 
-3. Use `testPaths` in CI (`@xstate/test/paths` needs no fast-check). Add
+3. Use `testPaths` in CI (`@statelyai/test/paths` needs no fast-check). Add
    `propertyTest` with `until` when payloads, ordering, or timing matter, or
    the graph is too large to enumerate. Use `createPlaywrightSut` for web
    pages.
 
-Known issues in `2.0.0-beta.3` (check for a fixed release first):
+Known issues in `@xstate/test` `2.0.0-beta.3` (check for a fixed release first):
 
 - `failures` works only with `testPaths` from `@xstate/test` (needs
   fast-check). From `@xstate/test/paths` it throws `failureStore.load is not a
@@ -177,6 +177,7 @@ analytics, performance, copy not in the projection, multiple tabs or users.
 - A failure: `open_stately_editor` with the trace's events as
   `session.simulation`.
 - Coverage while tests run: see [Watch coverage](#watch-coverage).
+- Each step while tests run, when the user asks: see [Watch live](#watch-live).
 
 Copy links exactly. Without a Stately connection, say how to sign in (Claude
 Code: `/mcp`, authenticate `stately`; Codex: `codex mcp login stately`).
@@ -203,7 +204,7 @@ Report each run from the tests, then run them with
 
 ```ts
 import { test } from '@playwright/test';
-import { testCoverageToJSON } from '@xstate/test/paths';
+import { testCoverageToJSON } from '@statelyai/test/paths';
 
 type Result = {
   coverage: Parameters<typeof testCoverageToJSON>[0];
@@ -230,6 +231,46 @@ export async function reportCoverage({ coverage, results }: Result) {
 ```
 
 Call `reportCoverage(result)` with the result of each `testPaths`.
+
+## Watch live
+
+Optional. Offer it, and set it up only when the user wants to watch the test
+move through the model, step by step. Keep it off by default and in CI.
+
+It needs a `@statelyai/test` version with the `inspect` option (check the
+installed README for "Watch a test run live") and `@statelyai/sdk` as a dev
+dependency. Turn it on with an environment variable:
+
+```ts
+import { createInspector } from '@statelyai/sdk/inspect';
+
+const inspector = process.env.WATCH
+  ? createInspector({ launch: 'browser' })
+  : undefined;
+await inspector?.ready;
+
+const result = await testPaths(machine, {
+  ...options,
+  inspect: inspector && { inspector: inspector.inspect, stepDelay: 500 }
+});
+```
+
+- Create one inspector per test file and call `inspector?.destroy()` after the
+  last test. Calls that share it and the machine show up as one actor.
+- `stepDelay` is the real time in milliseconds after each step. Raise the test
+  timeout by the number of steps times the delay.
+- Run one test file, in one worker, with a small set of paths
+  (`WATCH=1 npx vitest run checkout.test.ts`). For Playwright, add `--headed
+  --workers=1` to see the page beside the chart.
+- The chart follows the active state. A failing run ends in red with a
+  `test.failed` event. To watch the shrunk sequence, pass `inspect` to
+  `replayTest`.
+- The hosted inspector receives event payloads, and anyone with the link can
+  view them. Do not send secrets or personal data. For a local relay, install
+  `ws`, run `npx stately-sdk relay --port 4242`, and pass
+  `url: 'ws://localhost:4242'` to `createInspector`.
+- This shows the model. To watch the app's own actors, use the `inspect-app`
+  skill.
 
 ## Migrate from 0.x or 1.0 beta
 

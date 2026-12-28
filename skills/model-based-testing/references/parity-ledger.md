@@ -62,7 +62,7 @@ make the model accept any generated value.
 ```ts
 import { test } from 'vitest';
 import type { EventFrom } from 'xstate';
-import { testPaths } from '@xstate/test/paths';
+import { testPaths } from '@statelyai/test/paths';
 import { loginMachine } from './login.machine';
 import { sut } from './login.sut';
 import ledger from './e2e-parity.json';
@@ -85,8 +85,8 @@ for (const entry of ledger.tests.filter((t) => t.status === 'mapped')) {
 ```ts
 import { test } from '@playwright/test';
 import type { EventFrom } from 'xstate';
-import { testPaths } from '@xstate/test/paths';
-import { createPlaywrightSut } from '@xstate/test/playwright';
+import { testPaths } from '@statelyai/test/paths';
+import { createPlaywrightSut } from '@statelyai/test/playwright';
 import { loginMachine } from './login.machine';
 import { loginPage } from './login.page';
 import ledger from './e2e-parity.json' with { type: 'json' };
@@ -168,7 +168,7 @@ adapter setup throws.
 
 ```ts
 import type { Browser, BrowserContextOptions, Page } from '@playwright/test';
-import { createPlaywrightSut } from '@xstate/test/playwright';
+import { createPlaywrightSut } from '@statelyai/test/playwright';
 import { loginPage } from './login.page';
 
 const pageSut = (page: Page) => createPlaywrightSut(page, loginPage);
