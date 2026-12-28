@@ -6,6 +6,7 @@ Stately Skills are Claude skills for keeping your code, docs, and diagrams in sy
 
 <!-- list of skills in skills/ directory, linking to each skill's README.md with its frontmatter description -->
 
+- **[inspect-app](skills/inspect-app/README.md)** - Connect any running app to Stately live inspection, with or without XState, and watch its actors, states, and events.
 - **[model-based-testing](skills/model-based-testing/README.md)** - Write model-based tests with @statelyai/test 2.0 beta, replace existing end-to-end tests without losing coverage, and visualize the test model in Stately.
 - **[readme](skills/readme/README.md)** - Keep README files in sync with the codebase using symbolic HTML comments.
 - **[state-management](skills/state-management/README.md)** - Model, review, and refactor application state so source state stays minimal, derived state is computed, and impossible states are not representable.
