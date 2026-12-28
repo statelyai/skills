@@ -65,14 +65,14 @@ nodes and transitions green and uncovered ones red as tests report runs.
 
 <!-- files and directories in skills/model-based-testing/ with a one-line description each -->
 
-| Path                          | Contents                                                   |
-| ----------------------------- | ---------------------------------------------------------- |
-| `SKILL.md`                    | Setup, model test, replacement, and reporting workflow     |
-| `references/parity-ledger.md` | Ledger format and templates for replacing end-to-end tests |
-| `scripts/parity-check.mjs`    | Checks the ledger against inventories and execution evidence      |
-| `scripts/coverage-viewer.mjs` | Local server that shows live coverage on the model         |
-| `scripts/parity-check.test.mjs` | Regression tests for the parity checker |
-| `evals/`                      | Evaluation prompts                                         |
+| Path                            | Contents                                                     |
+| ------------------------------- | ------------------------------------------------------------ |
+| `SKILL.md`                      | Setup, model test, replacement, and reporting workflow       |
+| `references/parity-ledger.md`   | Ledger format and templates for replacing end-to-end tests   |
+| `scripts/parity-check.mjs`      | Checks the ledger against inventories and execution evidence |
+| `scripts/coverage-viewer.mjs`   | Local server that shows live coverage on the model           |
+| `scripts/parity-check.test.mjs` | Regression tests for the parity checker                      |
+| `evals/`                        | Evaluation prompts                                           |
 
 ## Related skills
 

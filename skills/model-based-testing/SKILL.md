@@ -37,7 +37,7 @@ Known issues in `2.0.0-beta.3` (check for a fixed release first):
 
 - `failures` works only with `testPaths` from `@xstate/test` (needs
   fast-check). From `@xstate/test/paths` it throws `failureStore.load is not a
-  function`.
+function`.
 - With `@playwright/test` 1.64+, `createPlaywrightSut(page)` fails to
   type-check (`tracing.start()` returns `Promise<Disposable>`). Pass
   `page as Page & PlaywrightPage`. Playwright does not type-check tests, so
@@ -133,6 +133,7 @@ templates: [references/parity-ledger.md](references/parity-ledger.md).
    succeed: quote the action as `legacy` and use the oracle that fails when
    the action has no effect. One event can group a fill and its submit when
    no assertion falls between them.
+
 4. Replay each mapped entry with
    `testPaths(machine, { fromEvents, strictReplay: true })`. For intentional
    no-ops, use a scoped `strictReplay.allowUnhandled` predicate. If the
@@ -202,8 +203,8 @@ Report each run from the tests, then run them with
 `MBT_VIEWER_URL=http://127.0.0.1:5173`:
 
 ```ts
-import { test } from '@playwright/test';
-import { testCoverageToJSON } from '@xstate/test/paths';
+import { test } from "@playwright/test";
+import { testCoverageToJSON } from "@xstate/test/paths";
 
 type Result = {
   coverage: Parameters<typeof testCoverageToJSON>[0];
@@ -216,15 +217,15 @@ export async function reportCoverage({ coverage, results }: Result) {
   const url = process.env.MBT_VIEWER_URL;
   if (!url) return;
   await fetch(`${url}/coverage`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
+    method: "POST",
+    headers: { "content-type": "application/json" },
     body: JSON.stringify({
       coverage: testCoverageToJSON(coverage),
       paths: results.map(({ path }) =>
-        path.steps.map((step) => ({ event: step.event.type, value: step.state.value }))
+        path.steps.map((step) => ({ event: step.event.type, value: step.state.value })),
       ),
-      label: test.info().title
-    })
+      label: test.info().title,
+    }),
   }).catch(() => {});
 }
 ```
