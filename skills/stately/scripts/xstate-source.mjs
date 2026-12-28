@@ -551,6 +551,13 @@ function staticKey(name, depth) {
 function staticPropertyName(name) {
   return staticKey(name, 0);
 }
+function untypedParameterText(parameter) {
+  return [
+    parameter.dotDotDotToken ? "..." : "",
+    parameter.name.getText(),
+    parameter.initializer ? ` = ${parameter.initializer.getText()}` : ""
+  ].join("");
+}
 
 // packages/graph-tools/src/v6TransitionBindings.ts
 var V6_ARG_BINDINGS = [
@@ -5234,7 +5241,7 @@ function enqueueParamName(fn) {
 function guardParams(fn) {
   const param = fn.parameters[0];
   if (!param) return "()";
-  return `(${param.getText()})`;
+  return `(${untypedParameterText(param)})`;
 }
 function transitionContextIdentity(fn) {
   const parameter = fn.parameters[0]?.name;
@@ -6959,7 +6966,7 @@ function normalizeFunctionTransition(fn, bindings, depth, eventlessValue = false
         ...transition,
         meta: {
           ...isRecordValue(transition.meta) ? transition.meta : {},
-          [EVENTLESS_PARAMS_META]: guardParams(fn)
+          [EVENTLESS_PARAMS_META]: `(${parameter.getText()})`
         }
       };
     }
