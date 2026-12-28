@@ -49,7 +49,9 @@ The coding host reads source. Stately stores and displays the resulting estimate
    flow, add `flow` to the walkthrough, which plays every transition in the app
    and turns the screens into a mockup that the flow runs. When the screen shows
    the flow's context, such as a cart's rows and total, add `show`, so that the
-   mockup follows it.
+   mockup follows it. For a hosted project, `statelyai spec upload-visuals`
+   uploads the pictures (Pro); ask the user first, because it publishes
+   screenshots of their app to the project.
 6. Return the project Features URL, scope and gaps. The user reads
    through the inventory before future updates.
 
