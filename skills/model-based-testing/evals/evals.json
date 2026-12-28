@@ -24,7 +24,7 @@
       "files": [],
       "expectations": [
         "The model uses XState v6 syntax (object or function transitions, `schemas` with `types<...>()` or Zod), not v5 string targets.",
-        "The answer reads or cites the installed `@statelyai/test` README or `xstate/docs/model-based-testing.md` for the API.",
+        "The answer reads or cites the installed `@statelyai/test` README or docs, or `xstate/docs/model-based-testing.md` for the API.",
         "The answer shows or links the model in Stately with `visualize_machine` before or alongside writing the SUT adapter.",
         "`projectModel` and `read()` return the same shape and include only values the UI shows.",
         "Server validation errors are modeled as event cases or outcomes with stubs, not real network calls.",

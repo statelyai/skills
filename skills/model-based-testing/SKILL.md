@@ -19,7 +19,8 @@ Rules:
    `@statelyai/test@beta xstate@beta fast-check` as dev dependencies and say they
    are betas. With `xstate` 5, ask before upgrading, or put the model tests in
    a separate workspace package with `xstate@beta`.
-2. Read `node_modules/@statelyai/test/README.md` (API) and
+2. Read `node_modules/@statelyai/test/README.md`, the pages in
+   `node_modules/@statelyai/test/docs/` if that folder exists, and
    `node_modules/xstate/docs/model-based-testing.md`. Write the machine in v6
    syntax (`node_modules/xstate/docs/agents.md` or the `xstate-v6` skill). If
    the packages are not installed, read the tarballs:
@@ -237,9 +238,15 @@ Call `reportCoverage(result)` with the result of each `testPaths`.
 Optional. Offer it, and set it up only when the user wants to watch the test
 move through the model, step by step. Keep it off by default and in CI.
 
-It needs a `@statelyai/test` version with the `inspect` option (check the
-installed README for "Watch a test run live") and `@statelyai/sdk` as a dev
-dependency. Turn it on with an environment variable:
+It needs `@statelyai/sdk` as a dev dependency and a `@statelyai/test` version
+with the `inspect` option. Check the installed types; no match means that the
+version does not have it, so skip this step and say so:
+
+```sh
+grep -rl TestInspectOptions node_modules/@statelyai/test/dist --include='*.d.ts'
+```
+
+Turn it on with an environment variable:
 
 ```ts
 import { createInspector } from '@statelyai/sdk/inspect';
@@ -265,8 +272,9 @@ const result = await testPaths(machine, {
 - The chart follows the active state. A failing run ends in red with a
   `test.failed` event. To watch the shrunk sequence, pass `inspect` to
   `replayTest`.
-- The hosted inspector receives event payloads, and anyone with the link can
-  view them. Do not send secrets or personal data. For a local relay, install
+- The hosted inspector receives event payloads, full snapshots with context,
+  and failure details, and anyone with the link can view them. Do not send
+  secrets or personal data. For a local relay, install
   `ws`, run `npx stately-sdk relay --port 4242`, and pass
   `url: 'ws://localhost:4242'` to `createInspector`.
 - This shows the model. To watch the app's own actors, use the `inspect-app`
@@ -274,8 +282,9 @@ const result = await testPaths(machine, {
 
 ## Migrate from 0.x or 1.0 beta
 
-Follow the installed README's migration section. Keep the old tests until the
-new ones pass with equal or higher state node coverage.
+Follow `node_modules/@statelyai/test/docs/migration.md`, or the migration
+section of the installed README in versions without `docs/`. Keep the old tests
+until the new ones pass with equal or higher state node coverage.
 
 ## Report
 
