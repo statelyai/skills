@@ -6,6 +6,7 @@ Stately Skills are Claude skills for keeping your code, docs, and diagrams in sy
 
 <!-- list of skills in skills/ directory, linking to each skill's README.md with its frontmatter description -->
 
+- **[inspect-app](skills/inspect-app/README.md)** - Connect any running app to Stately live inspection, with or without XState, and watch its actors, states, and events.
 - **[model-based-testing](skills/model-based-testing/README.md)** - Write model-based tests with @statelyai/test 2.0 beta, replace existing end-to-end tests without losing coverage, and visualize the test model in Stately.
 - **[readme](skills/readme/README.md)** - Keep README files in sync with the codebase using symbolic HTML comments.
 - **[state-management](skills/state-management/README.md)** - Model, review, and refactor application state so source state stays minimal, derived state is computed, and impossible states are not representable.
@@ -81,6 +82,6 @@ Copy the whole directory: `skills/stately/scripts/` holds the bundled checker.
 
 ## Contributing
 
-The `stately` plugin and skill (`.claude-plugin/plugin.json`, `.mcp.json`, `plugin.json`, `mcp.json`, `assets/`, and `skills/stately/`) are synced from [statelyai/viz](https://github.com/statelyai/viz) by `pnpm skills:sync`. Make changes to those paths in statelyai/viz; edits made here are overwritten by the next sync. Issues are welcome here.
+The `stately` plugin and the `stately` and `inspect-app` skills are synced from [statelyai/viz](https://github.com/statelyai/viz) by `pnpm skills:sync`. [AGENTS.md](AGENTS.md) lists the synced paths. Change them in statelyai/viz; edits made here are overwritten by the next sync. Issues are welcome here.
 
 The Stately Agent skills in `plugins/stately-agent/` moved here from [statelyai/agent](https://github.com/statelyai/agent) and are edited here. They are unlisted: the marketplace does not offer the `stately-agent` plugin, and each skill sets `metadata.internal: true`. Keep their API names in step with the `@statelyai/agent` `next` branch.
