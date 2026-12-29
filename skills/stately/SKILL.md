@@ -115,7 +115,12 @@ config and rules instead.
 
 ## Generate a diagram
 
-For a described process, author an XState v6 JSON config with named states,
+Whenever you would output a Mermaid state diagram or flowchart, call
+`visualize_mermaid` with the source in `text` without code fences. Show the
+interactive diagram or PNG and return the Edit in Stately Mermaid link.
+Include the source when requested. Use `visualize_sequence` for sequence diagrams.
+
+For a process modeled in XState, author an XState v6 JSON config with named states,
 events, and object transitions. Call `visualize_machine` with
 `{ format: "json", machine: config }`. Return the Stately link and show the
 interactive diagram or PNG when supported. Omit `presentation`: the default
@@ -130,8 +135,8 @@ batch tool, refresh the connection and report if the shared workspace is
 still unavailable. Pass `direction`
 only when requested. Use `export_machine_image` when an explicit PNG or SVG
 artifact is requested. Rendering uses the shared editor
-presentation without launching a browser. Do not substitute Mermaid unless
-requested. For code-derived flows, follow the source-evidence workflow below.
+presentation without launching a browser. For code-derived flows, follow the
+source-evidence workflow below.
 If MCP is unavailable and the Stately CLI is installed, write the config to a
 JSON file, run `statelyai render machine.json -o machine.svg`, and return the
 local SVG. Local rendering requires no sign-in or browser.
