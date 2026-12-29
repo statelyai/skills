@@ -1602,10 +1602,10 @@ function primitiveToZod(schema, type, purpose) {
         result += ".datetime({ offset: true })";
       }
       if (typeof schema.minLength === "number") {
-        result += `.min(${schema.minLength})`;
+        result += `.refine((value) => Array.from(value).length >= ${schema.minLength})`;
       }
       if (typeof schema.maxLength === "number") {
-        result += `.max(${schema.maxLength})`;
+        result += `.refine((value) => Array.from(value).length <= ${schema.maxLength})`;
       }
       if (schema.pattern) {
         result += `.regex(new RegExp(${serializeJS(schema.pattern)}))`;
@@ -2775,8 +2775,55 @@ function canonicalSchemaPropertyName(node) {
   }
   return `key:${node.text}`;
 }
-function canonicalizeSchemaExpressionNode(node) {
+function zodChainStartsWithString(node) {
+  let current = unwrapExpression2(node);
+  while (import_typescript3.default.isCallExpression(current) && import_typescript3.default.isPropertyAccessExpression(current.expression)) {
+    const methodName = current.expression.name.text;
+    if (["optional", "nullable", "nullish", "default"].includes(methodName)) {
+      return false;
+    }
+    const receiver = unwrapExpression2(current.expression.expression);
+    if (import_typescript3.default.isIdentifier(receiver)) {
+      return methodName === "string" || current.arguments.length === 0 && ZOD_FORMATS[methodName]?.type === "string";
+    }
+    current = receiver;
+  }
+  return false;
+}
+function canonicalGeneratedStringLengthCheck(node) {
+  if (!import_typescript3.default.isCallExpression(node) || !import_typescript3.default.isPropertyAccessExpression(node.expression)) {
+    return void 0;
+  }
+  const name = node.expression.name.text;
+  let refinement;
+  if ((name === "min" || name === "max") && node.arguments.length === 1) {
+    const length = jsonLiteralExpressionToValue(
+      unwrapExpression2(node.arguments[0])
+    );
+    if (typeof length === "number" && length >= 0) {
+      refinement = {
+        key: name === "min" ? "minLength" : "maxLength",
+        length
+      };
+    }
+  } else if (name === "refine") {
+    refinement = zodUnicodeLengthRefinement(node.arguments);
+  }
+  if (!refinement || !zodChainStartsWithString(node.expression.expression)) {
+    return void 0;
+  }
+  const receiver = canonicalizeSchemaExpressionNode(
+    node.expression.expression,
+    true
+  );
+  return `${receiver}.zod-string-length:${refinement.key}:${refinement.length}`;
+}
+function canonicalizeSchemaExpressionNode(node, normalizeGeneratedStringLengths = false) {
   while (import_typescript3.default.isParenthesizedExpression(node)) node = node.expression;
+  if (normalizeGeneratedStringLengths) {
+    const stringLengthCheck = canonicalGeneratedStringLengthCheck(node);
+    if (stringLengthCheck) return stringLengthCheck;
+  }
   if (import_typescript3.default.isIdentifier(node)) return `identifier:${node.text}`;
   if (import_typescript3.default.isStringLiteral(node) || import_typescript3.default.isNoSubstitutionTemplateLiteral(node)) {
     return `string:${JSON.stringify(node.text)}`;
@@ -2785,18 +2832,29 @@ function canonicalizeSchemaExpressionNode(node) {
   if (import_typescript3.default.isBigIntLiteral(node)) return `bigint:${node.text}`;
   if (import_typescript3.default.isRegularExpressionLiteral(node)) return `regexp:${node.text}`;
   if (import_typescript3.default.isPrefixUnaryExpression(node) || import_typescript3.default.isPostfixUnaryExpression(node)) {
-    return `${import_typescript3.default.SyntaxKind[node.kind]}(${import_typescript3.default.SyntaxKind[node.operator]},${canonicalizeSchemaExpressionNode(node.operand)})`;
+    return `${import_typescript3.default.SyntaxKind[node.kind]}(${import_typescript3.default.SyntaxKind[node.operator]},${canonicalizeSchemaExpressionNode(
+      node.operand,
+      normalizeGeneratedStringLengths
+    )})`;
   }
   if (import_typescript3.default.isPropertyAssignment(node)) {
-    return `PropertyAssignment(${canonicalSchemaPropertyName(node.name)},${canonicalizeSchemaExpressionNode(node.initializer)})`;
+    return `PropertyAssignment(${canonicalSchemaPropertyName(node.name)},${canonicalizeSchemaExpressionNode(
+      node.initializer,
+      normalizeGeneratedStringLengths
+    )})`;
   }
   if (import_typescript3.default.isShorthandPropertyAssignment(node)) {
-    const objectAssignment = node.objectAssignmentInitializer ? `,${canonicalizeSchemaExpressionNode(node.objectAssignmentInitializer)}` : "";
+    const objectAssignment = node.objectAssignmentInitializer ? `,${canonicalizeSchemaExpressionNode(
+      node.objectAssignmentInitializer,
+      normalizeGeneratedStringLengths
+    )}` : "";
     return `ShorthandPropertyAssignment(${canonicalSchemaPropertyName(node.name)}${objectAssignment})`;
   }
   const children = [];
   import_typescript3.default.forEachChild(node, (child) => {
-    children.push(canonicalizeSchemaExpressionNode(child));
+    children.push(
+      canonicalizeSchemaExpressionNode(child, normalizeGeneratedStringLengths)
+    );
   });
   return `${import_typescript3.default.SyntaxKind[node.kind]}(${children.join(",")})`;
 }
@@ -2818,6 +2876,10 @@ function schemaExpressionTextNode(text) {
 function canonicalizeSchemaExpressionText(text) {
   const node = schemaExpressionTextNode(text);
   return node ? canonicalizeSchemaExpressionNode(node) : null;
+}
+function canonicalizeGeneratedSchemaExpressionText(text) {
+  const node = schemaExpressionTextNode(text);
+  return node ? canonicalizeSchemaExpressionNode(node, true) : null;
 }
 function canonicalizeSchemaCallFirstArgumentText(text) {
   const node = schemaExpressionTextNode(text);
@@ -2876,10 +2938,10 @@ function patternPropertiesMetadata(node) {
 function generatedPatternPropertiesSchema(node, imports, requireObject) {
   const metadata = patternPropertiesMetadata(node);
   if (!metadata || !zodImportReceiver(metadata.receiver, imports)) return null;
-  const generatedExpression = canonicalizeSchemaExpressionText(
+  const generatedExpression = canonicalizeGeneratedSchemaExpressionText(
     jsonSchemaToZod(metadata.schema)
   );
-  if (!generatedExpression || canonicalizeSchemaExpressionNode(node) !== generatedExpression) {
+  if (!generatedExpression || canonicalizeSchemaExpressionNode(node, true) !== generatedExpression) {
     return null;
   }
   if (requireObject && metadata.schema.type !== "object" && metadata.schema.properties === void 0) {
@@ -2899,7 +2961,7 @@ function generatedPatternPropertiesConditionalBaseSchema(node, imports, requireO
   while (import_typescript3.default.isCallExpression(generated) && import_typescript3.default.isPropertyAccessExpression(generated.expression) && generated.expression.name.text === "default" && generated.arguments.length === 1) {
     generated = unwrapExpression2(generated.expression.expression);
   }
-  if (!import_typescript3.default.isCallExpression(generated) || !import_typescript3.default.isPropertyAccessExpression(generated.expression) || generated.expression.name.text !== "pipe" || generated.arguments.length !== 1 || canonicalizeSchemaExpressionNode(generated.arguments[0]) !== canonicalizeSchemaExpressionNode(node)) {
+  if (!import_typescript3.default.isCallExpression(generated) || !import_typescript3.default.isPropertyAccessExpression(generated.expression) || generated.expression.name.text !== "pipe" || generated.arguments.length !== 1 || canonicalizeSchemaExpressionNode(generated.arguments[0], true) !== canonicalizeSchemaExpressionNode(node, true)) {
     return null;
   }
   const baseSchema = { ...metadata.schema };
@@ -3649,6 +3711,35 @@ function combineDivisors(left, right) {
   const combined = left / divisor * right;
   return Number.isSafeInteger(combined) ? combined : void 0;
 }
+function zodUnicodeLengthRefinement(args) {
+  const [first] = args;
+  const refinement = first && unwrapExpression2(first);
+  if (args.length !== 1 || !refinement || !import_typescript3.default.isArrowFunction(refinement) || refinement.parameters.length !== 1) {
+    return void 0;
+  }
+  const parameter = refinement.parameters[0].name;
+  if (!import_typescript3.default.isIdentifier(parameter) || import_typescript3.default.isBlock(refinement.body)) {
+    return void 0;
+  }
+  const body = unwrapExpression2(refinement.body);
+  if (!import_typescript3.default.isBinaryExpression(body)) return void 0;
+  const key = body.operatorToken.kind === import_typescript3.default.SyntaxKind.GreaterThanEqualsToken ? "minLength" : body.operatorToken.kind === import_typescript3.default.SyntaxKind.LessThanEqualsToken ? "maxLength" : void 0;
+  if (!key) return void 0;
+  const length = jsonLiteralExpressionToValue(unwrapExpression2(body.right));
+  if (typeof length !== "number" || length < 0) {
+    return void 0;
+  }
+  const left = unwrapExpression2(body.left);
+  if (!import_typescript3.default.isPropertyAccessExpression(left) || left.name.text !== "length") {
+    return void 0;
+  }
+  const arrayFrom = unwrapExpression2(left.expression);
+  if (!import_typescript3.default.isCallExpression(arrayFrom) || arrayFrom.arguments.length !== 1 || !import_typescript3.default.isPropertyAccessExpression(arrayFrom.expression) || arrayFrom.expression.name.text !== "from" || !import_typescript3.default.isIdentifier(arrayFrom.expression.expression) || arrayFrom.expression.expression.text !== "Array") {
+    return void 0;
+  }
+  const value = unwrapExpression2(arrayFrom.arguments[0]);
+  return import_typescript3.default.isIdentifier(value) && value.text === parameter.text ? { key, length } : void 0;
+}
 function zodCheckSchema(schema, name, args) {
   const [first] = args;
   const argument = first && unwrapExpression2(first);
@@ -3662,6 +3753,21 @@ function zodCheckSchema(schema, name, args) {
     }
     if (name === "nonempty")
       return { ...schema, minLength: Math.max(schema.minLength ?? 0, 1) };
+    if (name === "refine") {
+      const refinement = zodUnicodeLengthRefinement(args);
+      if (refinement?.key === "minLength") {
+        return {
+          ...schema,
+          minLength: Math.max(schema.minLength ?? 0, refinement.length)
+        };
+      }
+      if (refinement?.key === "maxLength") {
+        return {
+          ...schema,
+          maxLength: Math.min(schema.maxLength ?? Infinity, refinement.length)
+        };
+      }
+    }
     if (typeof number === "number" && number >= 0) {
       if (name === "min")
         return { ...schema, minLength: Math.max(schema.minLength ?? 0, number) };
@@ -3904,10 +4010,10 @@ function schemaExpressionToValue(node, bindings, imports, requireObject = false,
   }
   const value = unwrapExpression2(node);
   if (!requireObject && generatedSchemaHint !== void 0 && typeof generatedSchemaHint === "object" && generatedSchemaHint !== null && !Array.isArray(generatedSchemaHint)) {
-    const generatedExpression = canonicalizeSchemaExpressionText(
+    const generatedExpression = canonicalizeGeneratedSchemaExpressionText(
       jsonSchemaToZodExclusion(generatedSchemaHint)
     );
-    if (generatedExpression && canonicalizeSchemaExpressionNode(value) === generatedExpression) {
+    if (generatedExpression && canonicalizeSchemaExpressionNode(value, true) === generatedExpression) {
       return generatedSchemaHint;
     }
   }
@@ -3975,6 +4081,10 @@ function schemaExpressionToValue(node, bindings, imports, requireObject = false,
     );
     if (schema === null) return null;
     if (name.text === "optional" && !value.arguments.length) return schema;
+    if (name.text === "refine" && typeof schema !== "boolean") {
+      const refined = zodCheckSchema(schema, name.text, value.arguments);
+      if (refined !== void 0) return refined;
+    }
     if (ZOD_CHECKS_ONLY.has(name.text)) return schema;
     if (["nullable", "nullish"].includes(name.text) && !value.arguments.length)
       return requireObject ? null : nullableSchema(schema);
