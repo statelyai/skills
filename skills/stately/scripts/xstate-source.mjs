@@ -1706,8 +1706,21 @@ var uniqueItemsRefinement = `.refine((value) => {
   params: ${serializeJS(UNIQUE_ITEMS_PARAMS)},
 })`;
 function applyRequiredConstraint(result, schema, purpose) {
-  if (purpose !== "validation" || !Array.isArray(schema.required) || schema.required.length === 0 || // The object branch of a typeless schema already checks these.
-  schema.type === void 0 && TYPE_DEPENDENT_VALIDATION_KEYS.object.some(
+  if (!Array.isArray(schema.required) || schema.required.length === 0) {
+    return result;
+  }
+  if (purpose === "runtime") {
+    if (schema.additionalProperties !== false) return result;
+    const hasGeneratedObjectSchema = schema.type === "object" || Array.isArray(schema.type) && schema.type.includes("object") || schema.properties !== void 0 || schema.patternProperties !== void 0;
+    if (!hasGeneratedObjectSchema) return result;
+    const properties = schema.properties ?? {};
+    const undeclaredRequired = schema.required.filter(
+      (key) => !Object.hasOwn(properties, key)
+    );
+    if (undeclaredRequired.length === 0) return result;
+    return `z.unknown().refine(${requiredRefinement(undeclaredRequired)}).pipe(${result})`;
+  }
+  if (schema.type === void 0 && TYPE_DEPENDENT_VALIDATION_KEYS.object.some(
     (key) => schema[key] !== void 0
   )) {
     return result;
@@ -2969,8 +2982,11 @@ function canonicalGeneratedStringLengthCheck(node) {
   );
   return `${receiver}.zod-string-length:${refinement.key}:${refinement.length}`;
 }
-function canonicalizeSchemaExpressionNode(node, normalizeGeneratedStringLengths = false) {
+function canonicalizeSchemaExpressionNode(node, normalizeGeneratedStringLengths = false, stripRequiredPipes = false) {
   while (import_typescript4.default.isParenthesizedExpression(node)) node = node.expression;
+  while (stripRequiredPipes && import_typescript4.default.isCallExpression(node) && requiredConstraintPipeKeys(node) !== null) {
+    node = unwrapExpression2(node.arguments[0]);
+  }
   if (normalizeGeneratedStringLengths) {
     const stringLengthCheck = canonicalGeneratedStringLengthCheck(node);
     if (stringLengthCheck) return stringLengthCheck;
@@ -2999,26 +3015,33 @@ function canonicalizeSchemaExpressionNode(node, normalizeGeneratedStringLengths 
   if (import_typescript4.default.isPrefixUnaryExpression(node) || import_typescript4.default.isPostfixUnaryExpression(node)) {
     return `${import_typescript4.default.SyntaxKind[node.kind]}(${import_typescript4.default.SyntaxKind[node.operator]},${canonicalizeSchemaExpressionNode(
       node.operand,
-      normalizeGeneratedStringLengths
+      normalizeGeneratedStringLengths,
+      stripRequiredPipes
     )})`;
   }
   if (import_typescript4.default.isPropertyAssignment(node)) {
     return `PropertyAssignment(${canonicalSchemaPropertyName(node.name)},${canonicalizeSchemaExpressionNode(
       node.initializer,
-      normalizeGeneratedStringLengths
+      normalizeGeneratedStringLengths,
+      stripRequiredPipes
     )})`;
   }
   if (import_typescript4.default.isShorthandPropertyAssignment(node)) {
     const objectAssignment = node.objectAssignmentInitializer ? `,${canonicalizeSchemaExpressionNode(
       node.objectAssignmentInitializer,
-      normalizeGeneratedStringLengths
+      normalizeGeneratedStringLengths,
+      stripRequiredPipes
     )}` : "";
     return `ShorthandPropertyAssignment(${canonicalSchemaPropertyName(node.name)}${objectAssignment})`;
   }
   const children = [];
   import_typescript4.default.forEachChild(node, (child) => {
     children.push(
-      canonicalizeSchemaExpressionNode(child, normalizeGeneratedStringLengths)
+      canonicalizeSchemaExpressionNode(
+        child,
+        normalizeGeneratedStringLengths,
+        stripRequiredPipes
+      )
     );
   });
   return `${import_typescript4.default.SyntaxKind[node.kind]}(${children.join(",")})`;
@@ -3041,6 +3064,43 @@ function schemaExpressionTextNode(text) {
 function canonicalizeSchemaExpressionText(text) {
   const node = schemaExpressionTextNode(text);
   return node ? canonicalizeSchemaExpressionNode(node) : null;
+}
+function requiredConstraintPipeKeys(value) {
+  if (value.arguments.length !== 1) return null;
+  if (!import_typescript4.default.isPropertyAccessExpression(value.expression)) return null;
+  if (value.expression.name.text !== "pipe") return null;
+  const refinementCall = unwrapExpression2(value.expression.expression);
+  if (!import_typescript4.default.isCallExpression(refinementCall) || !import_typescript4.default.isPropertyAccessExpression(refinementCall.expression) || refinementCall.expression.name.text !== "refine" || refinementCall.arguments.length !== 1) {
+    return null;
+  }
+  const refinement = unwrapExpression2(refinementCall.arguments[0]);
+  if (!import_typescript4.default.isArrowFunction(refinement) || import_typescript4.default.isBlock(refinement.body)) return null;
+  const body = unwrapExpression2(refinement.body);
+  if (!import_typescript4.default.isBinaryExpression(body)) return null;
+  const check = unwrapExpression2(body.right);
+  if (!import_typescript4.default.isCallExpression(check) || !import_typescript4.default.isPropertyAccessExpression(check.expression)) {
+    return null;
+  }
+  const required = jsonLiteralExpressionToValue(
+    unwrapExpression2(check.expression.expression)
+  );
+  if (!Array.isArray(required)) return null;
+  const keys = required.filter((key) => typeof key === "string");
+  if (keys.length !== required.length) return null;
+  if (canonicalizeSchemaExpressionNode(refinement) !== canonicalizeSchemaExpressionText(requiredRefinement(keys))) {
+    return null;
+  }
+  return keys;
+}
+function hasRequiredConstraintPipe(node) {
+  if (import_typescript4.default.isCallExpression(node) && requiredConstraintPipeKeys(node) !== null) {
+    return true;
+  }
+  let found = false;
+  import_typescript4.default.forEachChild(node, (child) => {
+    found = found || hasRequiredConstraintPipe(child);
+  });
+  return found;
 }
 function canonicalizeGeneratedSchemaExpressionText(text) {
   const node = schemaExpressionTextNode(text);
@@ -3103,11 +3163,18 @@ function patternPropertiesMetadata(node) {
 function generatedPatternPropertiesSchema(node, imports, requireObject) {
   const metadata = patternPropertiesMetadata(node);
   if (!metadata || !zodImportReceiver(metadata.receiver, imports)) return null;
-  const generatedExpression = canonicalizeGeneratedSchemaExpressionText(
-    jsonSchemaToZod(metadata.schema)
-  );
-  if (!generatedExpression || canonicalizeSchemaExpressionNode(node, true) !== generatedExpression) {
-    return null;
+  const generatedNode = schemaExpressionTextNode(jsonSchemaToZod(metadata.schema));
+  const generatedExpression = generatedNode ? canonicalizeSchemaExpressionNode(generatedNode, true) : null;
+  const actualExpression = canonicalizeSchemaExpressionNode(node, true);
+  if (!generatedNode || !generatedExpression) return null;
+  if (actualExpression !== generatedExpression) {
+    const properties = metadata.schema.properties ?? {};
+    const undeclaredRequired = metadata.schema.required?.filter(
+      (key) => !Object.hasOwn(properties, key)
+    );
+    if (metadata.schema.additionalProperties !== false || !undeclaredRequired?.length || hasRequiredConstraintPipe(node) || actualExpression !== canonicalizeSchemaExpressionNode(generatedNode, true, true)) {
+      return null;
+    }
   }
   if (requireObject && metadata.schema.type !== "object" && metadata.schema.properties === void 0) {
     return null;
@@ -4401,8 +4468,10 @@ function schemaExpressionToValue(node, bindings, imports, requireObject = false,
         requireObject
       );
       if (propertyNamesSchema !== null) return propertyNamesSchema;
-      const objectKeywordSchema = requireObject ? null : objectKeywordPipeSchema(value, bindings, imports);
-      if (objectKeywordSchema !== null) return objectKeywordSchema;
+      const objectKeywordSchema = objectKeywordPipeSchema(value, bindings, imports);
+      if (objectKeywordSchema !== null && (!requireObject || typeof objectKeywordSchema !== "boolean" && objectKeywordSchema.type === "object")) {
+        return objectKeywordSchema;
+      }
       const uniqueItemsSchema = uniqueItemsPipeSchema(
         value,
         bindings,
