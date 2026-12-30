@@ -837,7 +837,7 @@ function analyzeSequenceExpression(source) {
       else if (char === quote) quote = null;
       continue;
     }
-    if (char === "/" && next === "/") {
+    if (char === "/" && next === "/" && source[index - 1] !== "\\") {
       lineComment = true;
       index++;
       continue;
@@ -855,9 +855,11 @@ function analyzeSequenceExpression(source) {
     else if (char === ")" || char === "]" || char === "}") depth--;
     else if (char === "," && depth === 0) sawTopLevelComma = true;
   }
+  const scanIsUncertain = depth !== 0 || quote !== null || lineComment || blockComment;
   return {
-    isSequence: sawTopLevelComma || depth !== 0 && source.includes(","),
-    endsInLineComment: lineComment
+    isSequence: sawTopLevelComma || scanIsUncertain && source.includes(","),
+    // Regex confusion can also hide a real trailing comment from the scan.
+    endsInLineComment: lineComment || scanIsUncertain && /(^|[^\\])\/\//.test(source)
   };
 }
 function serializeObject(obj, indent, step, expressionsAsCode) {
