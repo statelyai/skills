@@ -949,6 +949,12 @@ var PATTERN_PROPERTIES_PARAMS = {
   jsonSchemaKeyword: "patternProperties"
 };
 
+// packages/graph-tools/src/propertyNamesSchema.ts
+var PROPERTY_NAMES_MESSAGE = "Object property names must match the required schema";
+var PROPERTY_NAMES_PARAMS = {
+  jsonSchemaKeyword: "propertyNames"
+};
+
 // packages/graph-tools/src/uniqueItemsSchema.ts
 var UNIQUE_ITEMS_MESSAGE = "Array items must be unique";
 var UNIQUE_ITEMS_PARAMS = { jsonSchemaKeyword: "uniqueItems" };
@@ -960,18 +966,21 @@ function jsonSchemaToZod(schema) {
 function jsonSchemaToZodExclusion(schema) {
   return jsonSchemaToZodWithPurpose(schema, "validation");
 }
-function jsonSchemaToZodWithPurpose(schema, purpose, includePatternProperties = true, dependencyEventType) {
+function jsonSchemaToZodWithPurpose(schema, purpose, includePatternProperties = true, dependencyEventType, implicitPropertyName) {
   if (schema === false) return "z.never()";
   if (schema === true || schema === void 0 || schema === null) {
     return "z.unknown()";
   }
+  const baseSchema = { ...schema };
+  delete baseSchema.propertyNames;
   let result = schemaToZodWithoutDefault(
-    schema,
+    baseSchema,
     purpose,
     includePatternProperties
   );
   result = applyRequiredConstraint(result, schema, purpose);
   result = applyPropertyCountConstraints(result, schema, purpose);
+  result = applyPropertyNamesConstraint(result, schema, implicitPropertyName);
   result = applyUniqueItemsConstraint(result, schema);
   result = applyContainsConstraint(result, schema);
   result = applyDependenciesConstraint(
@@ -1713,6 +1722,35 @@ function requiredRefinement(required) {
   Array.isArray(value) ||
   ${requiredKeys}.every((key) => Object.prototype.hasOwnProperty.call(value, key))
 `;
+}
+function propertyNamesRefinement(definition, implicitPropertyName) {
+  const propertyNameSchema = definitionToZod(definition, "validation");
+  const keys = implicitPropertyName ? `[${serializeJS(implicitPropertyName)}, ...Object.keys(value)]` : "Object.keys(value)";
+  return `(value) =>
+  value === null ||
+  typeof value !== 'object' ||
+  Array.isArray(value) ||
+  ${keys}.every(
+    (key) => (${propertyNameSchema}).safeParse(key).success,
+  )`;
+}
+function applyPropertyNamesConstraint(result, schema, implicitPropertyName) {
+  if (schema.propertyNames === void 0) return result;
+  const params = serializeJS(
+    {
+      ...PROPERTY_NAMES_PARAMS,
+      schema: raw(serializeJSONValue(schema.propertyNames)),
+      ...implicitPropertyName ? { implicitPropertyName } : {}
+    },
+    4
+  );
+  return `z.unknown().refine(
+  ${propertyNamesRefinement(schema.propertyNames, implicitPropertyName)},
+  {
+    message: ${serializeJS(PROPERTY_NAMES_MESSAGE)},
+    params: ${params},
+  },
+).pipe(${result})`;
 }
 function isDependencyKeyArray(value) {
   return Array.isArray(value) && value.every((key) => typeof key === "string");
@@ -2832,7 +2870,21 @@ function canonicalizeSchemaExpressionNode(node, normalizeGeneratedStringLengths 
   }
   if (import_typescript3.default.isNumericLiteral(node)) return `number:${node.text}`;
   if (import_typescript3.default.isBigIntLiteral(node)) return `bigint:${node.text}`;
-  if (import_typescript3.default.isRegularExpressionLiteral(node)) return `regexp:${node.text}`;
+  if (import_typescript3.default.isRegularExpressionLiteral(node)) {
+    const end = node.text.lastIndexOf("/");
+    if (end === node.text.length - 1) {
+      return `regexp-pattern:${JSON.stringify(node.text.slice(1, end))}`;
+    }
+    return `regexp:${node.text}`;
+  }
+  if (import_typescript3.default.isNewExpression(node) && import_typescript3.default.isIdentifier(node.expression) && node.expression.text === "RegExp" && node.arguments?.length === 1) {
+    const pattern = jsonLiteralExpressionToValue(
+      unwrapExpression2(node.arguments[0])
+    );
+    if (typeof pattern === "string") {
+      return `regexp-pattern:${JSON.stringify(pattern)}`;
+    }
+  }
   if (import_typescript3.default.isPrefixUnaryExpression(node) || import_typescript3.default.isPostfixUnaryExpression(node)) {
     return `${import_typescript3.default.SyntaxKind[node.kind]}(${import_typescript3.default.SyntaxKind[node.operator]},${canonicalizeSchemaExpressionNode(
       node.operand,
@@ -3947,6 +3999,179 @@ function mergeTypelessUnion(schema, context) {
   }
   return { ...merged, ...rest };
 }
+function propertyNamesRefinementSchemaExpression(refinement, implicitPropertyName) {
+  const arrow = unwrapExpression2(refinement);
+  if (!import_typescript3.default.isArrowFunction(arrow) || arrow.parameters.length !== 1) return null;
+  const parameter = arrow.parameters[0];
+  if (!parameter || !import_typescript3.default.isIdentifier(parameter.name) || import_typescript3.default.isBlock(arrow.body)) {
+    return null;
+  }
+  const parameterName = parameter.name.text;
+  const isParameterReference = (node) => import_typescript3.default.isIdentifier(node) && node.text === parameterName;
+  const operands = [];
+  const collectOrOperands = (expression) => {
+    const node = unwrapExpression2(expression);
+    if (import_typescript3.default.isBinaryExpression(node) && node.operatorToken.kind === import_typescript3.default.SyntaxKind.BarBarToken) {
+      collectOrOperands(node.left);
+      collectOrOperands(node.right);
+      return;
+    }
+    operands.push(node);
+  };
+  collectOrOperands(arrow.body);
+  if (operands.length !== 4) return null;
+  const [nullCheck, typeCheck, arrayCheck, everyExpression] = operands;
+  const nullCheckExpression = unwrapExpression2(nullCheck);
+  if (!import_typescript3.default.isBinaryExpression(nullCheckExpression) || nullCheckExpression.operatorToken.kind !== import_typescript3.default.SyntaxKind.EqualsEqualsEqualsToken || !isParameterReference(unwrapExpression2(nullCheckExpression.left)) || unwrapExpression2(nullCheckExpression.right).kind !== import_typescript3.default.SyntaxKind.NullKeyword) {
+    return null;
+  }
+  const typeCheckExpression = unwrapExpression2(typeCheck);
+  if (!import_typescript3.default.isBinaryExpression(typeCheckExpression)) return null;
+  const typeOf = unwrapExpression2(typeCheckExpression.left);
+  const typeName = unwrapExpression2(typeCheckExpression.right);
+  if (typeCheckExpression.operatorToken.kind !== import_typescript3.default.SyntaxKind.ExclamationEqualsEqualsToken || !import_typescript3.default.isTypeOfExpression(typeOf) || !isParameterReference(unwrapExpression2(typeOf.expression)) || !import_typescript3.default.isStringLiteral(typeName) || typeName.text !== "object") {
+    return null;
+  }
+  const arrayCheckExpression = unwrapExpression2(arrayCheck);
+  if (!import_typescript3.default.isCallExpression(arrayCheckExpression) || !import_typescript3.default.isPropertyAccessExpression(arrayCheckExpression.expression) || arrayCheckExpression.expression.name.text !== "isArray" || !import_typescript3.default.isIdentifier(arrayCheckExpression.expression.expression) || arrayCheckExpression.expression.expression.text !== "Array" || arrayCheckExpression.arguments.length !== 1 || !isParameterReference(unwrapExpression2(arrayCheckExpression.arguments[0]))) {
+    return null;
+  }
+  const every = unwrapExpression2(everyExpression);
+  if (!import_typescript3.default.isCallExpression(every) || !import_typescript3.default.isPropertyAccessExpression(every.expression) || every.expression.name.text !== "every" || every.arguments.length !== 1) {
+    return null;
+  }
+  const objectKeysInput = (node) => {
+    const keysCall = unwrapExpression2(node);
+    return import_typescript3.default.isCallExpression(keysCall) && import_typescript3.default.isPropertyAccessExpression(keysCall.expression) && keysCall.expression.name.text === "keys" && import_typescript3.default.isIdentifier(keysCall.expression.expression) && keysCall.expression.expression.text === "Object" && keysCall.arguments.length === 1 && isParameterReference(unwrapExpression2(keysCall.arguments[0]));
+  };
+  const keysReceiver = unwrapExpression2(every.expression.expression);
+  let validKeysReceiver = implicitPropertyName === void 0 && objectKeysInput(keysReceiver);
+  if (!validKeysReceiver && import_typescript3.default.isArrayLiteralExpression(keysReceiver)) {
+    const elements = keysReceiver.elements;
+    const implicitType = elements[0];
+    const spreadKeys = elements[1];
+    validKeysReceiver = elements.length === 2 && implicitType !== void 0 && import_typescript3.default.isStringLiteral(implicitType) && implicitType.text === implicitPropertyName && spreadKeys !== void 0 && import_typescript3.default.isSpreadElement(spreadKeys) && objectKeysInput(spreadKeys.expression);
+  }
+  if (!validKeysReceiver) return null;
+  const callback = unwrapExpression2(every.arguments[0]);
+  if (!import_typescript3.default.isArrowFunction(callback) || callback.parameters.length !== 1 || import_typescript3.default.isBlock(callback.body)) {
+    return null;
+  }
+  const callbackParameter = callback.parameters[0];
+  if (!callbackParameter || !import_typescript3.default.isIdentifier(callbackParameter.name)) return null;
+  return inputSafeParseSchemaExpression(
+    callback.body,
+    callbackParameter.name.text
+  );
+}
+function propertyNamesPipeSchema(value, bindings, imports, requireObject) {
+  if (value.arguments.length !== 1) return null;
+  if (!import_typescript3.default.isPropertyAccessExpression(value.expression)) return null;
+  const refinementCall = unwrapExpression2(value.expression.expression);
+  if (!import_typescript3.default.isCallExpression(refinementCall) || !import_typescript3.default.isPropertyAccessExpression(refinementCall.expression) || refinementCall.expression.name.text !== "refine" || refinementCall.arguments.length !== 2) {
+    return null;
+  }
+  const refinement = refinementCall.arguments[0];
+  const options = refinementCall.arguments[1];
+  if (!refinement || !options) return null;
+  const optionsObject = unwrapExpression2(options);
+  if (objectLiteralStringProperty(optionsObject, "message") !== PROPERTY_NAMES_MESSAGE) {
+    return null;
+  }
+  const params = objectLiteralProperty(optionsObject, "params");
+  if (!params || objectLiteralStringProperty(params, "jsonSchemaKeyword") !== PROPERTY_NAMES_PARAMS.jsonSchemaKeyword) {
+    return null;
+  }
+  const schemaExpression = objectLiteralProperty(params, "schema");
+  const schemaValue = schemaExpression ? jsonLiteralExpressionToValue(schemaExpression) : void 0;
+  if (schemaExpression && (schemaValue === void 0 || Array.isArray(schemaValue) || typeof schemaValue !== "boolean" && (typeof schemaValue !== "object" || schemaValue === null))) {
+    return null;
+  }
+  const implicitPropertyNameExpression = objectLiteralProperty(
+    params,
+    "implicitPropertyName"
+  );
+  const implicitPropertyNameValue = implicitPropertyNameExpression ? objectLiteralStringProperty(params, "implicitPropertyName") : void 0;
+  if (implicitPropertyNameExpression && implicitPropertyNameValue == null) {
+    return null;
+  }
+  const implicitPropertyName = implicitPropertyNameValue ?? void 0;
+  const propertyNamesExpression = propertyNamesRefinementSchemaExpression(
+    refinement,
+    implicitPropertyName
+  );
+  if (!propertyNamesExpression) return null;
+  const parsedPropertyNames = schemaExpressionToValue(
+    propertyNamesExpression,
+    bindings,
+    imports,
+    false,
+    schemaValue
+  );
+  if (parsedPropertyNames === null) return null;
+  const schemaRoot = schemaChainRootIdentifier(propertyNamesExpression);
+  if (!schemaRoot) return null;
+  const expressionCanonical = canonicalizeSchemaExpressionNode(
+    propertyNamesExpression
+  );
+  if (!expressionCanonical) return null;
+  const generatedCanonicalFor = (definition) => {
+    let generatedCanonical = canonicalizeSchemaExpressionText(
+      jsonSchemaToZodExclusion(definition)
+    );
+    if (generatedCanonical && schemaRoot.text !== "z") {
+      generatedCanonical = generatedCanonical.replaceAll(
+        "identifier:z",
+        `identifier:${schemaRoot.text}`
+      );
+    }
+    return generatedCanonical;
+  };
+  const mergedPropertyNames = mergeTypelessUnion(
+    parsedPropertyNames,
+    "validation"
+  );
+  let propertyNames = mergedPropertyNames;
+  if (generatedCanonicalFor(propertyNames) !== expressionCanonical) {
+    const parsedDefinition = parsedPropertyNames;
+    if (mergedPropertyNames === parsedPropertyNames || generatedCanonicalFor(parsedDefinition) !== expressionCanonical) {
+      return null;
+    }
+    propertyNames = parsedDefinition;
+  }
+  const unknownSchema = schemaExpressionToValue(
+    refinementCall.expression.expression,
+    bindings,
+    imports
+  );
+  if (unknownSchema !== true) return null;
+  const schema = schemaExpressionToValue(
+    value.arguments[0],
+    bindings,
+    imports,
+    requireObject
+  );
+  if (schema === null) return null;
+  if (schema === false) return false;
+  if (schema === true) {
+    return requireObject ? null : { propertyNames };
+  }
+  if (requireObject && schema.type !== "object") return null;
+  if (schema.propertyNames !== void 0) {
+    const nestedPropertyNames = schema.propertyNames;
+    const rest = { ...schema };
+    delete rest.propertyNames;
+    return {
+      ...rest,
+      allOf: [
+        ...rest.allOf ?? [],
+        { propertyNames: nestedPropertyNames }
+      ],
+      propertyNames
+    };
+  }
+  return { ...schema, propertyNames };
+}
 function objectKeywordPipeSchema(value, bindings, imports) {
   if (value.arguments.length !== 1) return null;
   if (!import_typescript3.default.isPropertyAccessExpression(value.expression)) return null;
@@ -4058,6 +4283,13 @@ function schemaExpressionToValue(node, bindings, imports, requireObject = false,
         requireObject
       );
       if (dependenciesSchema !== null) return dependenciesSchema;
+      const propertyNamesSchema = propertyNamesPipeSchema(
+        value,
+        bindings,
+        imports,
+        requireObject
+      );
+      if (propertyNamesSchema !== null) return propertyNamesSchema;
       const objectKeywordSchema = requireObject ? null : objectKeywordPipeSchema(value, bindings, imports);
       if (objectKeywordSchema !== null) return objectKeywordSchema;
       const uniqueItemsSchema = uniqueItemsPipeSchema(
