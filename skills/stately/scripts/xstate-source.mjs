@@ -4698,7 +4698,12 @@ function propertyContext(parent, key) {
     return { ...inherited, paramsValue: true };
   }
   if (parent.effectArgumentValue) {
-    return { ...inherited, v6: parent.v6, effectArgumentValue: true };
+    return {
+      ...inherited,
+      v6: parent.v6,
+      effectArgumentValue: true,
+      assignPatch: parent.assignPatch
+    };
   }
   if (parent.invokeValue && key === "src") {
     return { ...inherited, v6: parent.v6, actorSourceValue: true };
@@ -7445,7 +7450,11 @@ function builtInActionFromCall(call, bindings, context, depth) {
     return argument ? expressionToValue(
       argument,
       bindings,
-      { ...context, effectArgumentValue: true },
+      {
+        ...context,
+        effectArgumentValue: true,
+        assignPatch: name === "assign"
+      },
       depth + 1
     ) : void 0;
   };
@@ -7571,6 +7580,7 @@ function methodFunctionExpression(method) {
 }
 function objectLiteralToValue(node, bindings, context, depth, overrides = /* @__PURE__ */ new Map()) {
   const result = {};
+  const keepsUndefined = context.assignPatch || context.assignmentMap || context.assignmentValue;
   for (const property of node.properties) {
     if (context.contractMap && import_typescript3.default.isMethodDeclaration(property) && property.body) {
       const key2 = propName(property.name);
@@ -7674,7 +7684,11 @@ function objectLiteralToValue(node, bindings, context, depth, overrides = /* @__
     if (childContext.implementationValue && childValue === void 0) {
       continue;
     }
-    setOwnProperty(result, key, childValue);
+    setOwnProperty(
+      result,
+      key,
+      childValue === void 0 && keepsUndefined && isUndefinedExpression(unwrapExpression2(property.initializer)) ? inlineCodeExpression("undefined") : childValue
+    );
   }
   if (context.v6 && context.transitionValue && ("guard" in result || "actions" in result)) {
     result.meta = {
