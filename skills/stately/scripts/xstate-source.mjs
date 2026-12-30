@@ -644,8 +644,10 @@ function getLiteralLines(code) {
           index--;
           break;
         }
-        if (code[index] === "\\" && ++index && code[index] === "\n") {
-          lines.add(++line);
+        if (code[index] === "\\") {
+          index++;
+          if (code[index] === "\r" && code[index + 1] === "\n") index++;
+          if (code[index] === "\n") lines.add(++line);
         }
       }
     } else if (char === "/" && code[index + 1] === "/") {
@@ -675,6 +677,20 @@ function indentCode(code, spaces, skipLines = 0) {
   return code.split("\n").map(
     (line, index) => index < skipLines || literalLines.has(index) ? line : line.trim() === "" ? "" : `${pad}${line}`
   ).join("\n");
+}
+function dedent(text, skipLines = 0) {
+  const lines = text.split("\n");
+  const literalLines = getLiteralLines(text);
+  const isIndented = (line, index) => index >= skipLines && !literalLines.has(index) && line.trim().length > 0;
+  const indents = lines.filter(isIndented).map((line) => line.match(/^(\s*)/)[1].length);
+  const minIndent = indents.length > 0 ? Math.min(...indents) : 0;
+  if (minIndent === 0) return text;
+  return lines.map(
+    (line, index) => isIndented(line, index) ? line.slice(minIndent) : line
+  ).join("\n");
+}
+function dedentExpression(code) {
+  return /^\s/.test(code) ? code : dedent(code, 1);
 }
 
 // packages/graph-tools/src/serializeJS.ts
@@ -883,7 +899,8 @@ function serializeObject(obj, indent, step, expressionsAsCode) {
       expressionsAsCode
     );
     if (expressionsAsCode && isRawExpression(val) && serialized.includes("\n")) {
-      const indentedCode = preservesAuthoredWhitespace(val) ? serialized : indentCode(serialized, inner, 1);
+      const code = isAuthoredCode(val) ? dedentExpression(serialized) : serialized;
+      const indentedCode = isRawCode(val) && val.preserveWhitespace ? serialized : indentCode(code, inner, 1);
       return `${pad}${k}: ${indentedCode},`;
     }
     return `${pad}${k}: ${serialized},`;
@@ -892,9 +909,8 @@ function serializeObject(obj, indent, step, expressionsAsCode) {
 ${lines.join("\n")}
 ${closePad}}`);
 }
-function preservesAuthoredWhitespace(value) {
+function isAuthoredCode(value) {
   if (isCodeExpression(value)) return true;
-  if (isRawCode(value) && value.preserveWhitespace) return true;
   const sourceValue = isRawCode(value) ? value.sourceValue : value;
   return Boolean(
     sourceValue && typeof sourceValue === "object" && SERIALIZED_SOURCE_ID in sourceValue
