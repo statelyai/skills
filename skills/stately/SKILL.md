@@ -139,7 +139,8 @@ presentation without launching a browser. For code-derived flows, follow the
 source-evidence workflow below.
 If MCP is unavailable and the Stately CLI is installed, write the config to a
 JSON file, run `statelyai render machine.json -o machine.svg`, and return the
-local SVG. Local rendering requires no sign-in or browser.
+local SVG. Rendering needs a connection and `statelyai login` or
+`STATELY_API_KEY`, and no browser.
 
 ## Model a flow
 
