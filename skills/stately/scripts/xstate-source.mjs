@@ -989,13 +989,19 @@ function jsonSchemaToZodWithPurpose(schema, purpose, includePatternProperties = 
   }
   const baseSchema = { ...schema };
   delete baseSchema.propertyNames;
+  const sameInstanceContext = { dependencyEventType, implicitPropertyName };
   let result = schemaToZodWithoutDefault(
     baseSchema,
     purpose,
-    includePatternProperties
+    includePatternProperties,
+    sameInstanceContext
   );
   result = applyRequiredConstraint(result, schema, purpose);
-  result = applyPropertyCountConstraints(result, schema, purpose);
+  result = applyPropertyCountConstraints(
+    result,
+    schema,
+    implicitPropertyName
+  );
   result = applyPropertyNamesConstraint(result, schema, implicitPropertyName);
   result = applyUniqueItemsConstraint(result, schema);
   result = applyContainsConstraint(result, schema);
@@ -1003,10 +1009,11 @@ function jsonSchemaToZodWithPurpose(schema, purpose, includePatternProperties = 
     result,
     schema,
     purpose,
-    dependencyEventType
+    dependencyEventType,
+    implicitPropertyName
   );
-  result = applyNotConstraint(result, schema);
-  result = applyConditionalConstraint(result, schema);
+  result = applyNotConstraint(result, schema, sameInstanceContext);
+  result = applyConditionalConstraint(result, schema, sameInstanceContext);
   if (purpose === "runtime" && schema.default !== void 0) {
     return `${result}.default(${serializeJSONValue(schema.default)})`;
   }
@@ -1055,11 +1062,12 @@ function isTupleSchema(schema) {
     schema.prefixItems
   );
 }
-function schemaToZodWithoutDefault(schema, purpose, includePatternProperties = true) {
+function schemaToZodWithoutDefault(schema, purpose, includePatternProperties = true, sameInstanceContext) {
   if (purpose === "validation" && schema.type === void 0 && !isBigIntSchema(schema)) {
     const typeless = typelessValidationSchemaToZod(
       schema,
-      includePatternProperties
+      includePatternProperties,
+      sameInstanceContext
     );
     if (typeless !== null) return typeless;
   }
@@ -1067,7 +1075,7 @@ function schemaToZodWithoutDefault(schema, purpose, includePatternProperties = t
     return patternPropertiesPipelineToZod(
       schema,
       purpose,
-      schemaToZodWithoutDefault(schema, purpose, false)
+      schemaToZodWithoutDefault(schema, purpose, false, sameInstanceContext)
     );
   }
   if (isBigIntSchema(schema)) return "z.bigint()";
@@ -1077,15 +1085,22 @@ function schemaToZodWithoutDefault(schema, purpose, includePatternProperties = t
     }
     return literalAndSiblingValidationToZod(
       schema,
-      includePatternProperties
+      includePatternProperties,
+      sameInstanceContext
     );
   }
   const compositions = [];
-  if (schema.oneOf) compositions.push(xorToZod(schema.oneOf, purpose));
-  if (schema.anyOf) compositions.push(unionToZod(schema.anyOf, purpose));
+  if (schema.oneOf) {
+    compositions.push(xorToZod(schema.oneOf, purpose, sameInstanceContext));
+  }
+  if (schema.anyOf) {
+    compositions.push(
+      unionToZod(schema.anyOf, purpose, true, sameInstanceContext)
+    );
+  }
   if (schema.allOf) {
     const schemas = schema.allOf.map(
-      (definition) => definitionToZod(definition, purpose)
+      (definition) => definitionToZod(definition, purpose, true, sameInstanceContext)
     );
     compositions.push(
       schemas.length === 0 ? "z.unknown()" : schemas.slice(1).reduce(
@@ -1097,7 +1112,14 @@ function schemaToZodWithoutDefault(schema, purpose, includePatternProperties = t
   if (compositions.length > 0) {
     const siblings = zodCompositionSiblings(schema);
     if (siblings) {
-      compositions.unshift(schemaToZodWithoutDefault(siblings, purpose));
+      compositions.unshift(
+        schemaToZodWithoutDefault(
+          siblings,
+          purpose,
+          true,
+          sameInstanceContext
+        )
+      );
     }
     return patternedCompositionToZod(
       schema,
@@ -1122,10 +1144,13 @@ function schemaToZodWithoutDefault(schema, purpose, includePatternProperties = t
     delete schemaWithoutDefault.dependentRequired;
     delete schemaWithoutDefault.dependentSchemas;
     delete schemaWithoutDefault.not;
+    delete schemaWithoutDefault.minProperties;
+    delete schemaWithoutDefault.maxProperties;
     return unionToZod(
       schema.type.map((type) => ({ ...schemaWithoutDefault, type })),
       purpose,
-      false
+      false,
+      sameInstanceContext
     );
   }
   const prefixItems = schema.prefixItems;
@@ -1150,7 +1175,8 @@ function schemaToZodWithoutDefault(schema, purpose, includePatternProperties = t
     const arraySchema = schemaToZodWithoutDefault(
       withoutObjectApplicators({ ...schema, type: "array" }),
       purpose,
-      includePatternProperties
+      includePatternProperties,
+      sameInstanceContext
     );
     if (hasSameInstanceObjectApplicators(schema)) {
       return arrayOrObjectOrScalarToZod(
@@ -1158,7 +1184,8 @@ function schemaToZodWithoutDefault(schema, purpose, includePatternProperties = t
         schemaToZodWithoutDefault(
           withoutArrayApplicators({ ...schema, type: "object" }),
           purpose,
-          includePatternProperties
+          includePatternProperties,
+          sameInstanceContext
         )
       );
     }
@@ -1727,21 +1754,25 @@ function applyRequiredConstraint(result, schema, purpose) {
   }
   return `z.unknown().refine(${requiredRefinement(schema.required)}).pipe(${result})`;
 }
-function applyPropertyCountConstraints(result, schema, purpose) {
-  if (purpose !== "validation") return result;
+function applyPropertyCountConstraints(result, schema, implicitPropertyName) {
   for (const key of ["minProperties", "maxProperties"]) {
     const bound = schema[key];
     if (typeof bound !== "number") continue;
-    result = `z.unknown().refine(${propertyCountRefinement(key, bound)}).pipe(${result})`;
+    result = `z.unknown().refine(${propertyCountRefinement(
+      key,
+      bound,
+      implicitPropertyName
+    )}).pipe(${result})`;
   }
   return result;
 }
-function propertyCountRefinement(key, bound) {
+function propertyCountRefinement(key, bound, implicitPropertyName) {
+  const count = implicitPropertyName ? `new Set([${serializeJS(implicitPropertyName)}, ...Object.keys(value)]).size` : "Object.keys(value).length";
   return `(value) =>
   value === null ||
   typeof value !== 'object' ||
   Array.isArray(value) ||
-  Object.keys(value).length ${key === "minProperties" ? ">=" : "<="} ${bound}`;
+  ${count} ${key === "minProperties" ? ">=" : "<="} ${bound}`;
 }
 function requiredRefinement(required) {
   const requiredKeys = `[${required.map((key) => serializeJS(key)).join(", ")}]`;
@@ -1813,7 +1844,7 @@ function dependencyMetadataMap(entries) {
   }
   return result;
 }
-function applyDependenciesConstraint(result, schema, purpose, dependencyEventType) {
+function applyDependenciesConstraint(result, schema, purpose, dependencyEventType, implicitPropertyName) {
   const dependentSchema = schema;
   const dependenciesEntries = dependencyEntriesFor(
     schema.dependencies,
@@ -1850,8 +1881,12 @@ function applyDependenciesConstraint(result, schema, purpose, dependencyEventTyp
         `    if (${triggerCheck} && !${requiredKeys}.every((key) => Object.prototype.hasOwnProperty.call(${inputName}, key))) return false;`
       );
     } else {
+      const dependencySchema = definitionToZod(dependency, "validation", true, {
+        dependencyEventType,
+        implicitPropertyName
+      });
       checks.push(
-        `    if (${triggerCheck} && !(${definitionToZod(dependency, "validation")}).safeParse(${inputName}).success) return false;`
+        `    if (${triggerCheck} && !(${dependencySchema}).safeParse(${inputName}).success) return false;`
       );
     }
   }
@@ -1890,10 +1925,15 @@ ${checks.join("\n")}
   },
 ).pipe(${result})`;
 }
-function applyNotConstraint(result, schema) {
+function applyNotConstraint(result, schema, sameInstanceContext) {
   if (schema.not === void 0 || schema.not === false) return result;
   if (schema.not === true) return "z.never()";
-  const excludedSchema = definitionToZod(schema.not, "validation");
+  const excludedSchema = definitionToZod(
+    schema.not,
+    "validation",
+    true,
+    sameInstanceContext
+  );
   const params = serializeJS(
     {
       ...NOT_PARAMS,
@@ -1915,11 +1955,16 @@ function conditionalRefinement(ifSchema, thenSchema, elseSchema) {
     ? (${thenSchema}).safeParse(value).success
     : (${elseSchema}).safeParse(value).success`;
 }
-function applyConditionalConstraint(result, schema) {
+function applyConditionalConstraint(result, schema, sameInstanceContext) {
   if (schema.if === void 0) return result;
-  const ifSchema = definitionToZod(schema.if, "validation");
-  const thenSchema = schema.then === void 0 ? "z.unknown()" : definitionToZod(schema.then, "validation");
-  const elseSchema = schema.else === void 0 ? "z.unknown()" : definitionToZod(schema.else, "validation");
+  const ifSchema = definitionToZod(
+    schema.if,
+    "validation",
+    true,
+    sameInstanceContext
+  );
+  const thenSchema = schema.then === void 0 ? "z.unknown()" : definitionToZod(schema.then, "validation", true, sameInstanceContext);
+  const elseSchema = schema.else === void 0 ? "z.unknown()" : definitionToZod(schema.else, "validation", true, sameInstanceContext);
   const params = serializeJS(
     {
       ...IF_THEN_ELSE_PARAMS,
@@ -2016,7 +2061,7 @@ var JSON_SCHEMA_ANNOTATION_KEYS = /* @__PURE__ */ new Set([
   "writeOnly",
   "deprecated"
 ]);
-function literalAndSiblingValidationToZod(schema, includePatternProperties) {
+function literalAndSiblingValidationToZod(schema, includePatternProperties, sameInstanceContext) {
   const validators = [];
   if (schema.enum) validators.push(enumToZod(schema.enum, "validation"));
   if (schema.const !== void 0) validators.push(constToZod(schema.const));
@@ -2040,7 +2085,12 @@ function literalAndSiblingValidationToZod(schema, includePatternProperties) {
     (key) => !JSON_SCHEMA_ANNOTATION_KEYS.has(key)
   )) {
     validators.push(
-      definitionToZod(siblings, "validation", includePatternProperties)
+      definitionToZod(
+        siblings,
+        "validation",
+        includePatternProperties,
+        sameInstanceContext
+      )
     );
   }
   return validators.slice(1).reduce(
@@ -2076,17 +2126,22 @@ function enumToZod(values, purpose) {
     purpose
   );
 }
-function unionToZod(definitions, purpose, includePatternProperties = true) {
+function unionToZod(definitions, purpose, includePatternProperties = true, sameInstanceContext) {
   const schemas = definitions.map(
-    (definition) => definitionToZod(definition, purpose, includePatternProperties)
+    (definition) => definitionToZod(
+      definition,
+      purpose,
+      includePatternProperties,
+      sameInstanceContext
+    )
   );
   if (schemas.length === 0) return "z.never()";
   if (schemas.length === 1) return schemas[0];
   return `z.union(${serializeJS(schemas.map((schema) => raw(schema)))})`;
 }
-function xorToZod(definitions, purpose) {
+function xorToZod(definitions, purpose, sameInstanceContext) {
   const schemas = definitions.map(
-    (definition) => definitionToZod(definition, purpose)
+    (definition) => definitionToZod(definition, purpose, true, sameInstanceContext)
   );
   if (schemas.length === 0) return "z.never()";
   if (schemas.length === 1) return schemas[0];
@@ -2124,7 +2179,7 @@ function otherTypesToZod(types) {
   if (key === "array,object") return scalarToZod();
   return `z.custom((value) => ${types.map((type) => OTHER_TYPE_CHECKS[type]).join(" && ")})`;
 }
-function typelessValidationSchemaToZod(schema, includePatternProperties) {
+function typelessValidationSchemaToZod(schema, includePatternProperties, sameInstanceContext) {
   const keywords = schema;
   const types = Object.keys(TYPE_DEPENDENT_VALIDATION_KEYS).filter(
     (type) => TYPE_DEPENDENT_VALIDATION_KEYS[type].some(
@@ -2143,7 +2198,8 @@ function typelessValidationSchemaToZod(schema, includePatternProperties) {
       definitionToZod(
         typed,
         "validation",
-        includePatternProperties
+        includePatternProperties,
+        sameInstanceContext
       )
     );
   });
@@ -2158,16 +2214,20 @@ function typelessValidationSchemaToZod(schema, includePatternProperties) {
   if (Object.keys(shared).length === 0) return typeChecks;
   return `z.intersection(${typeChecks}, ${schemaToZodWithoutDefault(
     shared,
-    "validation"
+    "validation",
+    true,
+    sameInstanceContext
   )})`;
 }
-function definitionToZod(definition, purpose, includePatternProperties = true) {
+function definitionToZod(definition, purpose, includePatternProperties = true, sameInstanceContext) {
   if (definition === false) return "z.never()";
   if (definition === true || definition === void 0) return "z.unknown()";
   return jsonSchemaToZodWithPurpose(
     definition,
     purpose,
-    includePatternProperties
+    includePatternProperties,
+    sameInstanceContext?.dependencyEventType,
+    sameInstanceContext?.implicitPropertyName
   );
 }
 function definitionHasDefault(definition) {
@@ -3167,7 +3227,19 @@ function generatedPatternPropertiesSchema(node, imports, requireObject) {
   const generatedExpression = generatedNode ? canonicalizeSchemaExpressionNode(generatedNode, true) : null;
   const actualExpression = canonicalizeSchemaExpressionNode(node, true);
   if (!generatedNode || !generatedExpression) return null;
-  if (actualExpression !== generatedExpression) {
+  let expressionMatches = actualExpression === generatedExpression;
+  if (!expressionMatches && (typeof metadata.schema.minProperties === "number" || typeof metadata.schema.maxProperties === "number")) {
+    const legacySchema = { ...metadata.schema };
+    delete legacySchema.minProperties;
+    delete legacySchema.maxProperties;
+    const legacyExpression = jsonSchemaToZod(legacySchema).replace(
+      serializeJSONValue(legacySchema, 4),
+      () => serializeJSONValue(metadata.schema, 4)
+    );
+    const legacyGeneratedNode = schemaExpressionTextNode(legacyExpression);
+    expressionMatches = !!legacyGeneratedNode && actualExpression === canonicalizeSchemaExpressionNode(legacyGeneratedNode, true);
+  }
+  if (!expressionMatches) {
     const properties = metadata.schema.properties ?? {};
     const undeclaredRequired = metadata.schema.required?.filter(
       (key) => !Object.hasOwn(properties, key)
@@ -4377,8 +4449,22 @@ function objectKeywordPipeSchema(value, bindings, imports) {
     const bound = jsonLiteralExpressionToValue(unwrapExpression2(check.right));
     if (typeof bound !== "number") return null;
     const key = check.operatorToken.kind === import_typescript4.default.SyntaxKind.GreaterThanEqualsToken ? "minProperties" : "maxProperties";
+    let implicitPropertyName;
+    const countExpression = unwrapExpression2(check.left);
+    if (import_typescript4.default.isPropertyAccessExpression(countExpression) && countExpression.name.text === "size") {
+      const setExpression = unwrapExpression2(countExpression.expression);
+      if (!import_typescript4.default.isNewExpression(setExpression) || !import_typescript4.default.isIdentifier(setExpression.expression) || setExpression.expression.text !== "Set" || setExpression.arguments?.length !== 1) {
+        return null;
+      }
+      const keysExpression = unwrapExpression2(setExpression.arguments[0]);
+      if (!import_typescript4.default.isArrayLiteralExpression(keysExpression)) return null;
+      const [implicitKey] = keysExpression.elements;
+      const implicit = implicitKey ? jsonLiteralExpressionToValue(unwrapExpression2(implicitKey)) : void 0;
+      if (typeof implicit !== "string") return null;
+      implicitPropertyName = implicit;
+    }
     keyword = { [key]: bound };
-    generated = propertyCountRefinement(key, bound);
+    generated = propertyCountRefinement(key, bound, implicitPropertyName);
   } else {
     return null;
   }
@@ -4722,6 +4808,33 @@ function schemaExpressionToValue(node, bindings, imports, requireObject = false,
     ...name.text === "object" ? { "x-zod-unknownKeys": "strip" } : name.text === "strictObject" ? { additionalProperties: false } : {}
   };
 }
+function isImplicitPropertyCountExpression(node) {
+  if (!import_typescript4.default.isExpression(node)) return false;
+  const countExpression = unwrapExpression2(node);
+  if (!import_typescript4.default.isPropertyAccessExpression(countExpression) || countExpression.name.text !== "size") {
+    return false;
+  }
+  const setExpression = unwrapExpression2(countExpression.expression);
+  if (!import_typescript4.default.isNewExpression(setExpression) || !import_typescript4.default.isIdentifier(setExpression.expression) || setExpression.expression.text !== "Set" || setExpression.arguments?.length !== 1) {
+    return false;
+  }
+  const keysExpression = unwrapExpression2(setExpression.arguments[0]);
+  if (!import_typescript4.default.isArrayLiteralExpression(keysExpression)) return false;
+  const [implicitKey, objectKeys] = keysExpression.elements;
+  if (!implicitKey || typeof jsonLiteralExpressionToValue(unwrapExpression2(implicitKey)) !== "string" || !objectKeys || !import_typescript4.default.isSpreadElement(objectKeys)) {
+    return false;
+  }
+  const keysCall = unwrapExpression2(objectKeys.expression);
+  return import_typescript4.default.isCallExpression(keysCall) && import_typescript4.default.isPropertyAccessExpression(keysCall.expression) && import_typescript4.default.isIdentifier(keysCall.expression.expression) && keysCall.expression.expression.text === "Object" && keysCall.expression.name.text === "keys";
+}
+function expressionHasImplicitPropertyCount(node) {
+  if (isImplicitPropertyCountExpression(node)) return true;
+  let found = false;
+  import_typescript4.default.forEachChild(node, (child) => {
+    found ||= expressionHasImplicitPropertyCount(child);
+  });
+  return found;
+}
 function schemasObjectToValue(node, bindings, imports) {
   const value = unwrapExpression2(node);
   if (!import_typescript4.default.isObjectLiteralExpression(value)) return null;
@@ -4743,8 +4856,10 @@ function schemasObjectToValue(node, bindings, imports) {
         const eventType = propName(eventProperty.name);
         const payload = unwrapExpression2(eventProperty.initializer);
         const binding = import_typescript4.default.isIdentifier(payload) ? targetBinding(payload) : void 0;
-        const schema2 = schemaExpressionToValue(
-          binding && isConstInitializer(binding) && binding.getSourceFile() === payload.getSourceFile() && binding.end < payload.pos ? binding : payload,
+        const source = binding && isConstInitializer(binding) && binding.getSourceFile() === payload.getSourceFile() && binding.end < payload.pos ? binding : payload;
+        const isEventSchema = ["events", "emitted", "rejections"].includes(key);
+        const schema2 = !isEventSchema && expressionHasImplicitPropertyCount(source) ? null : schemaExpressionToValue(
+          source,
           bindings,
           imports,
           key !== "children" && key !== "rejections"
@@ -4766,7 +4881,7 @@ function schemasObjectToValue(node, bindings, imports) {
         const params = implementation.initializer.properties.find(
           (candidate) => import_typescript4.default.isPropertyAssignment(candidate) && propName(candidate.name) === "params"
         );
-        const schema2 = params ? schemaExpressionToValue(params.initializer, bindings, imports) : null;
+        const schema2 = params && !expressionHasImplicitPropertyCount(params.initializer) ? schemaExpressionToValue(params.initializer, bindings, imports) : null;
         if (!isPrototypeAssignment(implementation)) {
           setOwnProperty(
             implementations,
@@ -4778,7 +4893,7 @@ function schemasObjectToValue(node, bindings, imports) {
       setOwnProperty(result, key, implementations);
       continue;
     }
-    const schema = schemaExpressionToValue(
+    const schema = expressionHasImplicitPropertyCount(property.initializer) ? null : schemaExpressionToValue(
       property.initializer,
       bindings,
       imports
