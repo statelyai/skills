@@ -1203,6 +1203,25 @@ function schemaToZodWithoutDefault(schema, purpose, includePatternProperties = t
   }
   return "z.unknown()";
 }
+function eventSchemaToZod(schema, eventType) {
+  const properties = schema.properties ?? {};
+  const payloadProperties = Object.fromEntries(
+    Object.entries(properties).filter(([key]) => key !== "type")
+  );
+  const typeSchema = properties.type;
+  const schemaEventType = typeof typeSchema === "object" && typeSchema !== null && typeof typeSchema.const === "string" ? typeSchema.const : void 0;
+  return jsonSchemaToZodWithPurpose(
+    {
+      ...schema,
+      properties: payloadProperties,
+      required: Array.isArray(schema.required) ? schema.required.filter((key) => key !== "type") : void 0
+    },
+    "runtime",
+    true,
+    eventType ?? schemaEventType,
+    "type"
+  );
+}
 function objectToZod(schema, purpose) {
   const properties = schema.properties ?? {};
   const required = new Set(
@@ -3223,7 +3242,9 @@ function patternPropertiesMetadata(node) {
 function generatedPatternPropertiesSchema(node, imports, requireObject) {
   const metadata = patternPropertiesMetadata(node);
   if (!metadata || !zodImportReceiver(metadata.receiver, imports)) return null;
-  const generatedNode = schemaExpressionTextNode(jsonSchemaToZod(metadata.schema));
+  const generatedNode = schemaExpressionTextNode(
+    expressionHasImplicitPropertyCount(node) ? eventSchemaToZod(metadata.schema) : jsonSchemaToZod(metadata.schema)
+  );
   const generatedExpression = generatedNode ? canonicalizeSchemaExpressionNode(generatedNode, true) : null;
   const actualExpression = canonicalizeSchemaExpressionNode(node, true);
   if (!generatedNode || !generatedExpression) return null;
@@ -3258,7 +3279,7 @@ function generatedPatternPropertiesConditionalBaseSchema(node, imports, requireO
   if (!metadata || !zodImportReceiver(metadata.receiver, imports)) return null;
   if (metadata.schema.if === void 0) return null;
   const generatedNode = schemaExpressionTextNode(
-    jsonSchemaToZod(metadata.schema)
+    expressionHasImplicitPropertyCount(node) ? eventSchemaToZod(metadata.schema) : jsonSchemaToZod(metadata.schema)
   );
   if (!generatedNode) return null;
   let generated = unwrapExpression2(generatedNode);
