@@ -117,7 +117,8 @@ config and rules instead.
 
 Whenever you would output a Mermaid state diagram or flowchart, call
 `visualize_mermaid` with the source in `text` without code fences. Show the
-interactive diagram or PNG and return the Edit in Stately Mermaid link.
+interactive diagram or PNG and return the Edit in Stately Mermaid link. To change
+a diagram, call it again with the changed source.
 Include the source when requested. Use `visualize_sequence` for sequence diagrams.
 
 For a process modeled in XState, author an XState v6 JSON config with named states,
